@@ -12,7 +12,7 @@ homepage = "https://github.com/okayfine996/rclean"
 documentation = "https://github.com/okayfine996/rclean#readme"
 keywords = ["rust", "cargo", "cleaner", "cli", "tui"]
 categories = ["command-line-utilities", "development-tools::cargo-plugins"]
-exclude = [".github/", "install.sh", "README.zh-CN.md"]
+exclude = [".github/", "install.sh", "scripts/", "README.zh-CN.md"]
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }

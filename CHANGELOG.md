@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Homebrew tap support (`brew install okayfine996/tap/rclean`) with shell completions and automated formula generation in `release.yml`.
+
 ## [0.1.1] - 2026-12-19
 
 ### Added

@@ -55,12 +55,21 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          path: repo
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           merge-multiple: true
       - name: Generate SHA256SUMS.txt
         run: sha256sum rclean-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Render Homebrew formula
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          sh repo/scripts/render-homebrew-formula.sh "$VERSION" SHA256SUMS.txt > rclean.rb
+          cat rclean.rb
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -69,3 +78,20 @@ jobs:
             rclean-*.tar.gz
             rclean-*.zip
             SHA256SUMS.txt
+            rclean.rb
+      - name: Update Homebrew tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        if: ${{ env.TAP_TOKEN != '' }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/okayfine996/homebrew-tap.git" tap
+          cp rclean.rb tap/Formula/rclean.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet Formula/rclean.rb; then
+            git add Formula/rclean.rb
+            git commit -m "rclean ${VERSION}"
+            git push origin main
+          fi

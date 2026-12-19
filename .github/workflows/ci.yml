@@ -25,9 +25,9 @@ jobs:
       - name: Check formatting
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --check
-      - name: Check install script syntax
+      - name: Check shell script syntax
         if: matrix.os == 'ubuntu-latest'
-        run: sh -n install.sh
+        run: sh -n install.sh && sh -n scripts/render-homebrew-formula.sh
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Rustdoc

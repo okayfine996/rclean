@@ -40,23 +40,36 @@ Tab switch  Space select  a all  t mode  Enter clean  ? help  q quit
 
 ## 安装
 
-### 方式 1：一键安装脚本（macOS / Linux）
+### 方式 1：Homebrew（macOS / Linux，推荐）
+
+```sh
+brew install okayfine996/tap/rclean
+```
+
+或先添加 Tap：
+
+```sh
+brew tap okayfine996/tap
+brew install rclean
+```
+
+### 方式 2：一键安装脚本（macOS / Linux）
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/okayfine996/rclean/main/install.sh | sh
 ```
 
-### 方式 2：Cargo 安装
+### 方式 3：Cargo 安装
 
 ```sh
 cargo install --git https://github.com/okayfine996/rclean
 ```
 
-### 方式 3：GitHub Releases 预编译包
+### 方式 4：GitHub Releases 预编译包
 
 前往 [Releases](https://github.com/okayfine996/rclean/releases) 下载对应平台（macOS Apple Silicon / Intel、Linux `x86_64`、Windows `x86_64`）压缩包，附带 `SHA256SUMS.txt` 校验文件。
 
-### 方式 4：从源码构建
+### 方式 5：从源码构建
 
 ```sh
 git clone https://github.com/okayfine996/rclean.git

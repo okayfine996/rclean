@@ -40,6 +40,19 @@ Tab switch  Space select  a all  t mode  Enter clean  ? help  q quit
 
 ## Installation
 
+### Homebrew (macOS / Linux)
+
+```sh
+brew install okayfine996/tap/rclean
+```
+
+Or tap first:
+
+```sh
+brew tap okayfine996/tap
+brew install rclean
+```
+
 ### Prebuilt Binary (macOS / Linux)
 
 ```sh
