@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-19
+
 ### Added
 - Mole-inspired TUI animations (`src/anim.rs`): Braille spinner, rotating header radar dot, sweeping hairline scan shimmer, cubic ease-out rolling byte counters, tactile toggle flash, live cleaning item stream, and sparkle completion modal.
 - Unified `Targets` + `Cargo Cache` two-tab TUI (`Tab` / `1` / `2`) with instant startup, streaming scan results (`scanner::scan_targets_streaming`), and live rescan (`r`).
@@ -32,5 +34,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Graceful `Ctrl+C` cancellation across scan, clean, cache, and TUI flows (exit code `130`).
 - Dual licensing (`MIT OR Apache-2.0`), bilingual docs (`README.md` / `README.zh-CN.md`), community templates, CI, automated multi-platform releases with `SHA256SUMS.txt`, and cross-platform `install.sh`.
 
-[Unreleased]: https://github.com/okayfine996/rclean/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/okayfine996/rclean/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/okayfine996/rclean/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/okayfine996/rclean/releases/tag/v0.1.0
