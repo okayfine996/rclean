@@ -1,0 +1,38 @@
+[package]
+name = "rclean"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+authors = ["fine <litesky@foxmail.com>"]
+description = "A fast, safe, interactive Rust build artifact and Cargo cache cleaner."
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/okayfine996/rclean"
+homepage = "https://github.com/okayfine996/rclean"
+documentation = "https://github.com/okayfine996/rclean#readme"
+keywords = ["rust", "cargo", "cleaner", "cli", "tui"]
+categories = ["command-line-utilities", "development-tools::cargo-plugins"]
+exclude = [".github/", "install.sh", "README.zh-CN.md"]
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+clap_complete = "4"
+crossterm = "0.28"
+ctrlc = "3"
+dirs = "6"
+indicatif = "0.17"
+ratatui = "0.29"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+trash = "5"
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
