@@ -10,8 +10,8 @@ pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# rclean configuration file
 # All settings are optional; CLI flags always override values defined here.
 
 # Default directories to scan when no paths are passed on the command line.
-# When empty, rclean scans the user's home directory (~) while skipping OS
-# system and media folders (Library, Pictures, Movies, Music, Downloads, AppData, etc.).
+# When empty, rclean scans the user's home directory (~) plus the current
+# directory (.), skipping OS system and media folders under home.
 # default_paths = ["~/workspace", "~/projects"]
 default_paths = []
 
@@ -127,6 +127,34 @@ pub fn load_config(
     Ok((parsed, Some(default_path)))
 }
 
+/// Resolves the default scan paths: user home directory (`~`) plus current
+/// directory (`.`), deduplicated when the current directory is already home.
+pub fn default_scan_paths() -> Vec<PathBuf> {
+    default_scan_paths_from(dirs::home_dir(), std::env::current_dir().ok())
+}
+
+fn default_scan_paths_from(home: Option<PathBuf>, cwd: Option<PathBuf>) -> Vec<PathBuf> {
+    let Some(home_dir) = home else {
+        return vec![PathBuf::from(".")];
+    };
+
+    let same_as_home = cwd.as_deref().is_some_and(|dir| {
+        if dir == home_dir {
+            return true;
+        }
+        match (fs::canonicalize(dir), fs::canonicalize(&home_dir)) {
+            (Ok(cc), Ok(ch)) => cc == ch,
+            _ => false,
+        }
+    });
+
+    if same_as_home {
+        vec![home_dir]
+    } else {
+        vec![home_dir, PathBuf::from(".")]
+    }
+}
+
 /// Merges CLI arguments over loaded configuration defaults.
 pub fn resolve_settings(
     cli: &Cli,
@@ -142,7 +170,7 @@ pub fn resolve_settings(
             .map(|p| expand_tilde(p))
             .collect()
     } else {
-        vec![dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))]
+        default_scan_paths()
     };
 
     let min_size = match cli.min_size {
@@ -247,11 +275,32 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_user_home_dir_when_no_paths_specified() {
+    fn default_scan_paths_includes_home_and_cwd_without_duplicates() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&work).unwrap();
+
+        assert_eq!(
+            default_scan_paths_from(Some(home.clone()), Some(work)),
+            vec![home.clone(), PathBuf::from(".")]
+        );
+        assert_eq!(
+            default_scan_paths_from(Some(home.clone()), Some(home.clone())),
+            vec![home]
+        );
+        assert_eq!(
+            default_scan_paths_from(None, Some(tmp.path().to_path_buf())),
+            vec![PathBuf::from(".")]
+        );
+    }
+
+    #[test]
+    fn defaults_to_user_home_and_cwd_when_no_paths_specified() {
         let cli = Cli::parse_from(["rclean", "--no-config"]);
         let merged = resolve_settings(&cli, &UserConfig::default(), None).unwrap();
-        let expected = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        assert_eq!(merged.paths, vec![expected]);
+        assert_eq!(merged.paths, default_scan_paths());
     }
 
     #[test]

@@ -25,7 +25,7 @@ Space select  a all  t trash/del  / filter  Enter clean  ? help  q quit
 ## 核心特性
 
 - **极简全屏 TUI + 智能 CLI 双模式**：在终端直接运行 `rclean` 自动进入 TUI 勾选清理；传入 `-y`、`--dry-run`、`--json`、`--quiet`、`--no-tui` 或处于管道时自动切换为精致的 CLI 表格模式。
-- **默认扫描用户主目录**：不传参数直接运行 `rclean` 即扫描 `~`，并自动跳过系统与媒体目录（`Library`、`Applications`、`Movies`、`Music`、`Pictures`、`Downloads`、`AppData` 等）。
+- **默认扫描用户主目录 + 当前目录**：不传参数直接运行 `rclean` 即扫描 `~` 与当前目录 `.`（若当前目录就是 `~` 则自动去重），并自动跳过主目录下的系统与媒体目录（`Library`、`Applications`、`Movies`、`Music`、`Pictures`、`Downloads`、`AppData` 等）。
 - **安全防误删**：
   - 严格校验 `Cargo.toml` 与真实目录属性，**绝不跟随或删除符号链接**，不会误删 Maven/Java `target`。
   - 自动检测 `.cargo-lock` 文件锁，**默认跳过正在编译中的项目**（`--include-locked` 可显式覆盖）。
@@ -68,7 +68,7 @@ cd rclean
 ## 快速上手
 
 ```sh
-# 在终端直接启动全屏 TUI（默认扫描用户主目录 ~，自动跳过系统/媒体目录）
+# 在终端直接启动全屏 TUI（默认扫描用户主目录 ~ 与当前目录 .）
 rclean
 
 # 仅扫描当前工作目录
@@ -149,7 +149,7 @@ rclean completions fish > ~/.config/fish/completions/rclean.fish
 
 | 参数 | 说明 |
 | --- | --- |
-| `[PATHS]...` | 要扫描的根目录或直接指定的 `target` 路径；未指定且未配置 `default_paths` 时默认扫描用户主目录 `~`（自动跳过 `Library`、`Applications`、`Movies`、`Music`、`Pictures`、`Downloads`、`AppData` 等系统/媒体目录） |
+| `[PATHS]...` | 要扫描的根目录或直接指定的 `target` 路径；未指定且未配置 `default_paths` 时默认扫描用户主目录 `~` 与当前目录 `.`（自动跳过 `Library`、`Applications`、`Movies`、`Music`、`Pictures`、`Downloads`、`AppData` 等系统/媒体目录） |
 | `-i, --interactive` | 强制进入全屏 TUI（要求 TTY） |
 | `--no-tui` | 强制使用经典 CLI 模式 |
 | `-y, --yes` | 跳过确认提示直接执行 |

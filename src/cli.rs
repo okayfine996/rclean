@@ -12,7 +12,7 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
 
-    /// Root directories (or direct `target` paths) to scan [default: user home directory `~`].
+    /// Root directories (or direct `target` paths) to scan [default: user home directory `~` and current directory `.`].
     pub paths: Vec<PathBuf>,
 
     /// Skip confirmation prompt and delete immediately.

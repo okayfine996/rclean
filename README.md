@@ -25,7 +25,7 @@ Space select  a all  t trash/del  / filter  Enter clean  ? help  q quit
 ## Features
 
 - **Minimalist TUI + Smart CLI**: Launches a clean, borderless full-screen TUI in interactive terminals, and automatically switches to table/script CLI mode when piped or passed `-y`, `--dry-run`, `--json`, `--quiet`, or `--no-tui`.
-- **Smart Home Scanning**: Running `rclean` with no arguments scans `~` automatically while skipping OS system and media folders (`Library`, `Applications`, `Movies`, `Music`, `Pictures`, `Downloads`, `AppData`, etc.).
+- **Smart Home Scanning**: Running `rclean` with no arguments scans `~` plus the current directory `.` automatically while skipping OS system and media folders under home (`Library`, `Applications`, `Movies`, `Music`, `Pictures`, `Downloads`, `AppData`, etc.).
 - **Safety First**:
   - Strictly validates `Cargo.toml` and directory metadata — **never follows or deletes symlinks**, and ignores Maven/Java `target` folders.
   - Detects active `.cargo-lock` locks and **skips projects currently being built** by default (`--include-locked` overrides).
@@ -68,7 +68,7 @@ cd rclean
 ## Quickstart
 
 ```sh
-# Launch full-screen TUI (scans ~ by default, skipping OS system/media folders)
+# Launch full-screen TUI (scans ~ and current directory . by default)
 rclean
 
 # Scan only the current directory
@@ -149,7 +149,7 @@ rclean completions fish > ~/.config/fish/completions/rclean.fish
 
 | Flag | Description |
 | --- | --- |
-| `[PATHS]...` | Root directories or direct `target` paths (defaults to `~` when unset and unconfigured) |
+| `[PATHS]...` | Root directories or direct `target` paths (defaults to `~` and `.` when unset and unconfigured) |
 | `-i, --interactive` | Force full-screen TUI mode (requires a TTY) |
 | `--no-tui` | Force classic CLI mode |
 | `-y, --yes` | Skip confirmation prompt and delete immediately |

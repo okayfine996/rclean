@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Default scan paths now include both the user home directory (`~`) and the current working directory (`.`), deduplicated when `cwd` is already `~`.
+
 ## [0.1.0] - 2026-12-19
 
 ### Added
