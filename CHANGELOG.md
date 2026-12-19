@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Mole-inspired TUI animations (`src/anim.rs`): Braille spinner, rotating header radar dot, sweeping hairline scan shimmer, cubic ease-out rolling byte counters, tactile toggle flash, live cleaning item stream, and sparkle completion modal.
+- Unified `Targets` + `Cargo Cache` two-tab TUI (`Tab` / `1` / `2`) with instant startup, streaming scan results (`scanner::scan_targets_streaming`), and live rescan (`r`).
+
 ### Changed
 - Default scan paths now include both the user home directory (`~`) and the current working directory (`.`), deduplicated when `cwd` is already `~`.
 

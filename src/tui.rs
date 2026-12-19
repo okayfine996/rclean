@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -17,18 +17,91 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Cell, Clear, Gauge, Paragraph, Row, Table, TableState,
+    Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Table, TableState,
 };
 use ratatui::{Frame, Terminal};
 
+use crate::anim::{
+    AnimatedValue, FlashTimer, indeterminate_bar, radar_frame, smooth_progress_bar, sparkle_frame,
+    spinner_frame,
+};
+use crate::cache::{self, CacheBucketInfo, CacheCleanSummary, CacheScanResult};
 use crate::cleaner::{self, CleanMode, CleanSummary};
 use crate::cli::{CleanProfile, SortField};
 use crate::format::{display_compact_path, format_age, format_bytes, format_duration_ms};
-use crate::scanner::{self, TargetInfo};
+use crate::scanner::{self, ScanConfig, ScanProgress, ScanResult, TargetInfo};
 
 const ONE_MIB_200: u64 = 200 * 1024 * 1024;
 const ONE_GIB: u64 = 1024 * 1024 * 1024;
 const HIGHLIGHT_BG: Color = Color::Indexed(238);
+const ANIM_FRAME_MS: u64 = 33;
+const IDLE_POLL_MS: u64 = 120;
+const TICK_INTERVAL_MS: u64 = 80;
+
+/// Active view tab inside the unified TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveTab {
+    Targets,
+    Cache,
+}
+
+/// Live status of an individual item inside the Mole-style cleaning feed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanFeedStatus {
+    Cleaning,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+/// One row shown in the live cleaning progress overlay.
+#[derive(Debug, Clone)]
+pub struct CleanFeedEntry {
+    pub label: String,
+    pub bytes: u64,
+    pub status: CleanFeedStatus,
+    pub error: Option<String>,
+}
+
+/// Unified summary shown in the completion modal for either tab.
+#[derive(Debug, Clone)]
+pub struct DoneSummary {
+    pub mode: CleanMode,
+    pub label: &'static str,
+    pub cleaned_count: usize,
+    pub failed_count: usize,
+    pub cancelled_count: usize,
+    pub freed_bytes: u64,
+    pub elapsed_ms: u128,
+}
+
+impl From<CleanSummary> for DoneSummary {
+    fn from(s: CleanSummary) -> Self {
+        Self {
+            mode: s.mode,
+            label: "target(s)",
+            cleaned_count: s.cleaned_count,
+            failed_count: s.failed_count,
+            cancelled_count: s.cancelled_count,
+            freed_bytes: s.freed_bytes,
+            elapsed_ms: s.elapsed_ms,
+        }
+    }
+}
+
+impl From<CacheCleanSummary> for DoneSummary {
+    fn from(s: CacheCleanSummary) -> Self {
+        Self {
+            mode: s.mode,
+            label: "cache bucket(s)",
+            cleaned_count: s.cleaned_count,
+            failed_count: s.failed_count,
+            cancelled_count: s.cancelled_count,
+            freed_bytes: s.freed_bytes,
+            elapsed_ms: s.elapsed_ms,
+        }
+    }
+}
 
 /// Active modal state inside the TUI.
 #[derive(Debug, Clone)]
@@ -40,19 +113,25 @@ pub enum TuiModal {
         completed: usize,
         total: usize,
         freed_bytes: u64,
-        current: String,
+        feed: Vec<CleanFeedEntry>,
     },
-    Done(CleanSummary),
+    Done(DoneSummary),
 }
 
 enum WorkerMsg {
-    Progress {
-        completed: usize,
-        total: usize,
-        freed_bytes: u64,
-        current: String,
+    ScanVisiting(PathBuf),
+    ScanFound(TargetInfo),
+    ScanFinished(ScanResult),
+    CacheFinished(CacheScanResult),
+    CleanItem {
+        label: String,
+        bytes: u64,
+        removed: bool,
+        cancelled: bool,
+        error: Option<String>,
     },
-    Finished(CleanSummary),
+    CleanTargetsFinished(CleanSummary),
+    CleanCacheFinished(CacheCleanSummary),
 }
 
 /// Configuration options passed into [`TuiState::new`].
@@ -70,10 +149,19 @@ pub struct TuiOptions {
 /// Pure, unit-testable state machine backing the interactive TUI.
 #[derive(Debug)]
 pub struct TuiState {
+    pub active_tab: ActiveTab,
     pub items: Vec<TargetInfo>,
     pub filtered_indices: Vec<usize>,
     pub selected: HashSet<PathBuf>,
     pub cursor: usize,
+    pub cache_home: Option<PathBuf>,
+    pub cache_buckets: Vec<CacheBucketInfo>,
+    pub cache_selected: HashSet<PathBuf>,
+    pub cache_cursor: usize,
+    pub cache_scanning: bool,
+    pub scanning: bool,
+    pub scan_path: Option<PathBuf>,
+    pub scan_elapsed_ms: Option<u128>,
     pub sort: SortField,
     pub search_active: bool,
     pub search_query: String,
@@ -83,19 +171,34 @@ pub struct TuiState {
     pub modal: TuiModal,
     pub status_message: Option<String>,
     pub should_quit: bool,
-    pub final_summary: Option<CleanSummary>,
+    pub final_summary: Option<DoneSummary>,
     pub locked_skipped_count: usize,
     pub protected_skipped_count: usize,
     pub kept_recent_count: usize,
+    pub anim_tick: u64,
+    pub total_anim: AnimatedValue,
+    pub selected_anim: AnimatedValue,
+    pub freed_anim: AnimatedValue,
+    pub flash: FlashTimer,
 }
 
 impl TuiState {
     pub fn new(items: Vec<TargetInfo>, opts: TuiOptions) -> Self {
+        let initial_total: u64 = items.iter().map(|i| i.reclaimable_bytes).sum();
         let mut state = Self {
+            active_tab: ActiveTab::Targets,
             items,
             filtered_indices: Vec::new(),
             selected: HashSet::new(),
             cursor: 0,
+            cache_home: None,
+            cache_buckets: Vec::new(),
+            cache_selected: HashSet::new(),
+            cache_cursor: 0,
+            cache_scanning: false,
+            scanning: false,
+            scan_path: None,
+            scan_elapsed_ms: None,
             sort: opts.sort,
             search_active: false,
             search_query: String::new(),
@@ -109,10 +212,97 @@ impl TuiState {
             locked_skipped_count: opts.locked_skipped_count,
             protected_skipped_count: opts.protected_skipped_count,
             kept_recent_count: opts.kept_recent_count,
+            anim_tick: 0,
+            total_anim: AnimatedValue::new(initial_total),
+            selected_anim: AnimatedValue::new(0),
+            freed_anim: AnimatedValue::new(0),
+            flash: FlashTimer::default(),
         };
         state.sort_items();
         state.apply_filter();
         state
+    }
+
+    pub fn begin_scan(&mut self, now: Instant) {
+        self.scanning = true;
+        self.cache_scanning = true;
+        self.scan_path = None;
+        self.scan_elapsed_ms = None;
+        self.items.clear();
+        self.selected.clear();
+        self.filtered_indices.clear();
+        self.cursor = 0;
+        self.cache_buckets.clear();
+        self.cache_selected.clear();
+        self.cache_cursor = 0;
+        self.total_anim.set_target(0, now);
+        self.selected_anim.set_target(0, now);
+        self.status_message = None;
+    }
+
+    pub fn push_streamed_target(&mut self, info: TargetInfo, now: Instant) {
+        if self.items.iter().any(|i| i.target_path == info.target_path) {
+            return;
+        }
+        self.items.push(info);
+        self.sort_items();
+        self.sync_counter_targets(now);
+    }
+
+    pub fn finish_scan(&mut self, res: ScanResult, now: Instant) {
+        self.scanning = false;
+        self.scan_path = None;
+        self.scan_elapsed_ms = Some(res.elapsed_ms);
+        self.locked_skipped_count = res.locked_skipped_count;
+        self.protected_skipped_count = res.protected_skipped_count;
+        self.kept_recent_count = res.kept_recent_count;
+        self.items = res.targets;
+        self.sort_items();
+        self.sync_counter_targets(now);
+    }
+
+    pub fn finish_cache_scan(&mut self, res: CacheScanResult, now: Instant) {
+        self.cache_scanning = false;
+        self.cache_home = Some(res.cargo_home);
+        self.cache_buckets = res.buckets;
+        self.cache_selected
+            .retain(|p| self.cache_buckets.iter().any(|b| b.exists && &b.path == p));
+        if self.cache_buckets.is_empty() {
+            self.cache_cursor = 0;
+        } else if self.cache_cursor >= self.cache_buckets.len() {
+            self.cache_cursor = self.cache_buckets.len() - 1;
+        }
+        self.sync_counter_targets(now);
+    }
+
+    pub fn sync_counter_targets(&mut self, now: Instant) {
+        let total = match self.active_tab {
+            ActiveTab::Targets => self.total_reclaimable_bytes(),
+            ActiveTab::Cache => self.cache_total_bytes(),
+        };
+        let selected = match self.active_tab {
+            ActiveTab::Targets => self.selected_total_bytes(),
+            ActiveTab::Cache => self.cache_selected_total_bytes(),
+        };
+        self.total_anim.set_target(total, now);
+        self.selected_anim.set_target(selected, now);
+    }
+
+    pub fn switch_tab(&mut self, tab: ActiveTab, now: Instant) {
+        if self.active_tab != tab {
+            self.active_tab = tab;
+            self.search_active = false;
+            self.status_message = None;
+            self.sync_counter_targets(now);
+        }
+    }
+
+    pub fn toggle_tab(&mut self, now: Instant) {
+        let next = match self.active_tab {
+            ActiveTab::Targets => ActiveTab::Cache,
+            ActiveTab::Cache => ActiveTab::Targets,
+        };
+        self.switch_tab(next, now);
     }
 
     pub fn sort_items(&mut self) {
@@ -152,100 +342,211 @@ impl TuiState {
         self.items.get(idx)
     }
 
+    pub fn current_cache_bucket(&self) -> Option<&CacheBucketInfo> {
+        self.cache_buckets.get(self.cache_cursor)
+    }
+
     pub fn move_up(&mut self) {
-        if self.cursor > 0 {
-            self.cursor -= 1;
+        match self.active_tab {
+            ActiveTab::Targets => {
+                if self.cursor > 0 {
+                    self.cursor -= 1;
+                }
+            }
+            ActiveTab::Cache => {
+                if self.cache_cursor > 0 {
+                    self.cache_cursor -= 1;
+                }
+            }
         }
     }
 
     pub fn move_down(&mut self) {
-        if self.cursor + 1 < self.filtered_indices.len() {
-            self.cursor += 1;
+        match self.active_tab {
+            ActiveTab::Targets => {
+                if self.cursor + 1 < self.filtered_indices.len() {
+                    self.cursor += 1;
+                }
+            }
+            ActiveTab::Cache => {
+                if self.cache_cursor + 1 < self.cache_buckets.len() {
+                    self.cache_cursor += 1;
+                }
+            }
         }
     }
 
     pub fn page_up(&mut self, step: usize) {
-        self.cursor = self.cursor.saturating_sub(step);
+        match self.active_tab {
+            ActiveTab::Targets => self.cursor = self.cursor.saturating_sub(step),
+            ActiveTab::Cache => self.cache_cursor = self.cache_cursor.saturating_sub(step),
+        }
     }
 
     pub fn page_down(&mut self, step: usize) {
-        if self.filtered_indices.is_empty() {
-            self.cursor = 0;
-        } else {
-            self.cursor = (self.cursor + step).min(self.filtered_indices.len() - 1);
+        match self.active_tab {
+            ActiveTab::Targets => {
+                if self.filtered_indices.is_empty() {
+                    self.cursor = 0;
+                } else {
+                    self.cursor = (self.cursor + step).min(self.filtered_indices.len() - 1);
+                }
+            }
+            ActiveTab::Cache => {
+                if self.cache_buckets.is_empty() {
+                    self.cache_cursor = 0;
+                } else {
+                    self.cache_cursor =
+                        (self.cache_cursor + step).min(self.cache_buckets.len() - 1);
+                }
+            }
         }
     }
 
     pub fn toggle_current(&mut self) {
-        let Some(&idx) = self.filtered_indices.get(self.cursor) else {
-            return;
-        };
-        let item = &self.items[idx];
-        if item.is_locked && !self.allow_locked {
-            self.status_message = Some(format!(
-                "'{}' is locked by Cargo (pass --include-locked to override)",
-                item.project_name
-            ));
-            return;
+        self.toggle_current_at(Instant::now());
+    }
+
+    pub fn toggle_current_at(&mut self, now: Instant) {
+        match self.active_tab {
+            ActiveTab::Targets => {
+                let Some(&idx) = self.filtered_indices.get(self.cursor) else {
+                    return;
+                };
+                let item = &self.items[idx];
+                if item.is_locked && !self.allow_locked {
+                    self.status_message = Some(format!(
+                        "'{}' is locked by Cargo (pass --include-locked to override)",
+                        item.project_name
+                    ));
+                    return;
+                }
+                self.status_message = None;
+                let path = item.target_path.clone();
+                if !self.selected.remove(&path) {
+                    self.selected.insert(path.clone());
+                }
+                self.flash.trigger(path, now);
+            }
+            ActiveTab::Cache => {
+                let Some(bucket) = self.cache_buckets.get(self.cache_cursor) else {
+                    return;
+                };
+                if !bucket.exists || bucket.size_bytes == 0 {
+                    self.status_message = Some("Bucket is empty".to_string());
+                    return;
+                }
+                self.status_message = None;
+                let path = bucket.path.clone();
+                if !self.cache_selected.remove(&path) {
+                    self.cache_selected.insert(path.clone());
+                }
+                self.flash.trigger(path, now);
+            }
         }
-        self.status_message = None;
-        if !self.selected.remove(&item.target_path) {
-            self.selected.insert(item.target_path.clone());
-        }
+        self.sync_counter_targets(now);
     }
 
     pub fn select_all_visible(&mut self) {
-        let mut skipped_locked = 0usize;
-        for &idx in &self.filtered_indices {
-            let item = &self.items[idx];
-            if item.is_locked && !self.allow_locked {
-                skipped_locked += 1;
-                continue;
+        let now = Instant::now();
+        match self.active_tab {
+            ActiveTab::Targets => {
+                let mut skipped_locked = 0usize;
+                for &idx in &self.filtered_indices {
+                    let item = &self.items[idx];
+                    if item.is_locked && !self.allow_locked {
+                        skipped_locked += 1;
+                        continue;
+                    }
+                    self.selected.insert(item.target_path.clone());
+                }
+                if skipped_locked > 0 {
+                    self.status_message = Some(format!(
+                        "Selected visible targets ({skipped_locked} locked skipped)"
+                    ));
+                } else {
+                    self.status_message = Some("Selected all visible targets".to_string());
+                }
             }
-            self.selected.insert(item.target_path.clone());
+            ActiveTab::Cache => {
+                for bucket in &self.cache_buckets {
+                    if bucket.exists && bucket.size_bytes > 0 {
+                        self.cache_selected.insert(bucket.path.clone());
+                    }
+                }
+                self.status_message = Some("Selected all non-empty cache buckets".to_string());
+            }
         }
-        if skipped_locked > 0 {
-            self.status_message = Some(format!(
-                "Selected visible targets ({skipped_locked} locked skipped)"
-            ));
-        } else {
-            self.status_message = Some("Selected all visible targets".to_string());
-        }
+        self.sync_counter_targets(now);
     }
 
-    /// Toggles selection for all unlocked visible items: clears if every
-    /// unlocked visible item is already selected, otherwise selects them all.
+    /// Toggles selection for all selectable items in the active tab.
     pub fn toggle_all_visible(&mut self) {
-        let mut has_selectable = false;
-        let mut all_selected = true;
-        for &idx in &self.filtered_indices {
-            let item = &self.items[idx];
-            if item.is_locked && !self.allow_locked {
-                continue;
-            }
-            has_selectable = true;
-            if !self.selected.contains(&item.target_path) {
-                all_selected = false;
-                break;
-            }
-        }
+        let now = Instant::now();
+        match self.active_tab {
+            ActiveTab::Targets => {
+                let mut has_selectable = false;
+                let mut all_selected = true;
+                for &idx in &self.filtered_indices {
+                    let item = &self.items[idx];
+                    if item.is_locked && !self.allow_locked {
+                        continue;
+                    }
+                    has_selectable = true;
+                    if !self.selected.contains(&item.target_path) {
+                        all_selected = false;
+                        break;
+                    }
+                }
 
-        if has_selectable && all_selected {
-            for &idx in &self.filtered_indices {
-                self.selected.remove(&self.items[idx].target_path);
+                if has_selectable && all_selected {
+                    for &idx in &self.filtered_indices {
+                        self.selected.remove(&self.items[idx].target_path);
+                    }
+                    self.status_message = Some("Selection cleared".to_string());
+                } else {
+                    self.select_all_visible();
+                }
             }
-            self.status_message = Some("Selection cleared".to_string());
-        } else {
-            self.select_all_visible();
+            ActiveTab::Cache => {
+                let mut has_selectable = false;
+                let mut all_selected = true;
+                for bucket in &self.cache_buckets {
+                    if !bucket.exists || bucket.size_bytes == 0 {
+                        continue;
+                    }
+                    has_selectable = true;
+                    if !self.cache_selected.contains(&bucket.path) {
+                        all_selected = false;
+                        break;
+                    }
+                }
+
+                if has_selectable && all_selected {
+                    self.cache_selected.clear();
+                    self.status_message = Some("Selection cleared".to_string());
+                } else {
+                    self.select_all_visible();
+                }
+            }
         }
+        self.sync_counter_targets(now);
     }
 
     pub fn clear_selection(&mut self) {
-        self.selected.clear();
+        let now = Instant::now();
+        match self.active_tab {
+            ActiveTab::Targets => self.selected.clear(),
+            ActiveTab::Cache => self.cache_selected.clear(),
+        }
         self.status_message = Some("Selection cleared".to_string());
+        self.sync_counter_targets(now);
     }
 
     pub fn select_older_than_days(&mut self, days: u64, now_secs: u64) {
+        if self.active_tab != ActiveTab::Targets {
+            return;
+        }
         let cutoff = now_secs.saturating_sub(days.saturating_mul(86_400));
         let mut count = 0usize;
         for &idx in &self.filtered_indices {
@@ -259,9 +560,13 @@ impl TuiState {
             }
         }
         self.status_message = Some(format!("Selected {count} target(s) older than {days}d"));
+        self.sync_counter_targets(Instant::now());
     }
 
     pub fn cycle_sort(&mut self) {
+        if self.active_tab != ActiveTab::Targets {
+            return;
+        }
         self.sort = self.sort.next();
         self.sort_items();
         self.status_message = Some(format!("Sorted by {}", self.sort));
@@ -287,10 +592,25 @@ impl TuiState {
         };
     }
 
+    pub fn active_selected_count(&self) -> usize {
+        match self.active_tab {
+            ActiveTab::Targets => self.selected.len(),
+            ActiveTab::Cache => self.cache_selected.len(),
+        }
+    }
+
     pub fn selected_targets(&self) -> Vec<TargetInfo> {
         self.items
             .iter()
             .filter(|i| self.selected.contains(&i.target_path))
+            .cloned()
+            .collect()
+    }
+
+    pub fn selected_cache_buckets(&self) -> Vec<CacheBucketInfo> {
+        self.cache_buckets
+            .iter()
+            .filter(|b| self.cache_selected.contains(&b.path))
             .cloned()
             .collect()
     }
@@ -305,6 +625,28 @@ impl TuiState {
 
     pub fn total_reclaimable_bytes(&self) -> u64 {
         self.items.iter().map(|i| i.reclaimable_bytes).sum()
+    }
+
+    pub fn cache_total_bytes(&self) -> u64 {
+        self.cache_buckets.iter().map(|b| b.size_bytes).sum()
+    }
+
+    pub fn cache_selected_total_bytes(&self) -> u64 {
+        self.cache_buckets
+            .iter()
+            .filter(|b| self.cache_selected.contains(&b.path))
+            .map(|b| b.size_bytes)
+            .sum()
+    }
+
+    pub fn is_animating(&self, now: Instant) -> bool {
+        self.scanning
+            || self.cache_scanning
+            || matches!(self.modal, TuiModal::Cleaning { .. } | TuiModal::Done(_))
+            || self.total_anim.is_animating(now)
+            || self.selected_anim.is_animating(now)
+            || self.freed_anim.is_animating(now)
+            || self.flash.any_active(now)
     }
 }
 
@@ -336,72 +678,100 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Launches the full-screen interactive TUI and returns the final exit code.
+/// Launches the TUI with pre-scanned targets (kept for direct library callers).
 pub fn run_tui(
-    mut state: TuiState,
+    state: TuiState,
     cwd: Option<PathBuf>,
     cancel: Arc<AtomicBool>,
 ) -> Result<i32, String> {
+    let (tx, rx) = mpsc::channel();
+    run_tui_loop(state, cwd, cancel, tx, rx)
+}
+
+fn spawn_scan_workers(
+    scan_config: ScanConfig,
+    jobs: Option<usize>,
+    cancel: Arc<AtomicBool>,
+    tx: mpsc::Sender<WorkerMsg>,
+) {
+    let tx_targets = tx.clone();
+    let cancel_targets = Arc::clone(&cancel);
+    thread::spawn(move || {
+        let run_scan = || {
+            scanner::scan_targets_streaming(&scan_config, &cancel_targets, true, |ev| match ev {
+                ScanProgress::Visiting(path) => {
+                    let _ = tx_targets.send(WorkerMsg::ScanVisiting(path));
+                }
+                ScanProgress::Found(info) => {
+                    let _ = tx_targets.send(WorkerMsg::ScanFound(info));
+                }
+            })
+        };
+
+        let result = match jobs {
+            Some(n) => match rayon::ThreadPoolBuilder::new().num_threads(n).build() {
+                Ok(pool) => pool.install(run_scan),
+                Err(_) => run_scan(),
+            },
+            None => run_scan(),
+        };
+
+        let _ = tx_targets.send(WorkerMsg::ScanFinished(result));
+    });
+
+    thread::spawn(move || {
+        if let Ok(cargo_home) = cache::resolve_cargo_home(None) {
+            let result = cache::scan_cargo_cache(&cargo_home, &[]);
+            let _ = tx.send(WorkerMsg::CacheFinished(result));
+        }
+    });
+}
+
+fn run_tui_loop(
+    mut state: TuiState,
+    cwd: Option<PathBuf>,
+    cancel: Arc<AtomicBool>,
+    tx: mpsc::Sender<WorkerMsg>,
+    rx: mpsc::Receiver<WorkerMsg>,
+) -> Result<i32, String> {
     let mut guard = TerminalGuard::enter()?;
     let mut table_state = TableState::default();
-    let mut worker_rx: Option<mpsc::Receiver<WorkerMsg>> = None;
+    let mut last_tick = Instant::now();
     let home = dirs::home_dir();
 
     loop {
+        let now = Instant::now();
+        if now.duration_since(last_tick) >= Duration::from_millis(TICK_INTERVAL_MS) {
+            state.anim_tick = state.anim_tick.wrapping_add(1);
+            last_tick = now;
+        }
+
         if cancel.load(Ordering::Relaxed) && !matches!(state.modal, TuiModal::Cleaning { .. }) {
             break;
         }
 
-        if let Some(rx) = &worker_rx {
-            let mut finished = None;
-            while let Ok(msg) = rx.try_recv() {
-                match msg {
-                    WorkerMsg::Progress {
-                        completed,
-                        total,
-                        freed_bytes,
-                        current,
-                    } => {
-                        state.modal = TuiModal::Cleaning {
-                            completed,
-                            total,
-                            freed_bytes,
-                            current,
-                        };
-                    }
-                    WorkerMsg::Finished(summary) => {
-                        finished = Some(summary);
-                    }
-                }
-            }
-
-            if let Some(summary) = finished {
-                let removed_paths: HashSet<PathBuf> = summary
-                    .results
-                    .iter()
-                    .filter(|r| r.removed)
-                    .map(|r| r.target_path.clone())
-                    .collect();
-                state
-                    .items
-                    .retain(|i| !removed_paths.contains(&i.target_path));
-                state.selected.retain(|p| !removed_paths.contains(p));
-                state.apply_filter();
-                state.final_summary = Some(summary.clone());
-                state.modal = TuiModal::Done(summary);
-                worker_rx = None;
-            }
-        }
+        drain_worker_messages(&mut state, &rx, now);
 
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
-        table_state.select(if state.filtered_indices.is_empty() {
-            None
-        } else {
-            Some(state.cursor)
+        table_state.select(match state.active_tab {
+            ActiveTab::Targets => {
+                if state.filtered_indices.is_empty() {
+                    None
+                } else {
+                    Some(state.cursor)
+                }
+            }
+            ActiveTab::Cache => {
+                if state.cache_buckets.is_empty() {
+                    None
+                } else {
+                    Some(state.cache_cursor)
+                }
+            }
         });
 
         guard
@@ -414,6 +784,7 @@ pub fn run_tui(
                     cwd.as_deref(),
                     home.as_deref(),
                     now_secs,
+                    now,
                 )
             })
             .map_err(|e| format!("failed to draw TUI frame: {e}"))?;
@@ -422,13 +793,27 @@ pub fn run_tui(
             break;
         }
 
-        if event::poll(Duration::from_millis(50))
+        let poll_ms = if state.is_animating(now) {
+            ANIM_FRAME_MS
+        } else {
+            IDLE_POLL_MS
+        };
+
+        if event::poll(Duration::from_millis(poll_ms))
             .map_err(|e| format!("terminal event poll failed: {e}"))?
             && let Event::Key(key) =
                 event::read().map_err(|e| format!("failed to read key event: {e}"))?
             && key.kind == KeyEventKind::Press
         {
-            handle_key(&mut state, key, &cancel, &mut worker_rx, now_secs);
+            handle_key(
+                &mut state,
+                key,
+                &cancel,
+                &tx,
+                now_secs,
+                Instant::now(),
+                None,
+            );
         }
     }
 
@@ -441,8 +826,9 @@ pub fn run_tui(
         };
         if summary.failed_count > 0 {
             eprintln!(
-                "{mode_verb} {} target(s), freed {} in {} ({} failed).",
+                "{mode_verb} {} {}, freed {} in {} ({} failed).",
                 summary.cleaned_count,
+                summary.label,
                 format_bytes(summary.freed_bytes),
                 format_duration_ms(summary.elapsed_ms),
                 summary.failed_count
@@ -450,8 +836,9 @@ pub fn run_tui(
             return Ok(1);
         }
         println!(
-            "{mode_verb} {} target(s), freed {} in {}.",
+            "{mode_verb} {} {}, freed {} in {}.",
             summary.cleaned_count,
+            summary.label,
             format_bytes(summary.freed_bytes),
             format_duration_ms(summary.elapsed_ms)
         );
@@ -460,12 +847,245 @@ pub fn run_tui(
     Ok(0)
 }
 
+/// Launches the live animated TUI with rescan (`r`) support.
+pub fn run_tui_interactive(
+    scan_config: ScanConfig,
+    opts: TuiOptions,
+    cwd: Option<PathBuf>,
+    jobs: Option<usize>,
+    cancel: Arc<AtomicBool>,
+) -> Result<i32, String> {
+    let mut state = TuiState::new(Vec::new(), opts);
+    state.begin_scan(Instant::now());
+
+    let (tx, rx) = mpsc::channel();
+    spawn_scan_workers(scan_config.clone(), jobs, Arc::clone(&cancel), tx.clone());
+
+    let mut guard = TerminalGuard::enter()?;
+    let mut table_state = TableState::default();
+    let mut last_tick = Instant::now();
+    let home = dirs::home_dir();
+
+    loop {
+        let now = Instant::now();
+        if now.duration_since(last_tick) >= Duration::from_millis(TICK_INTERVAL_MS) {
+            state.anim_tick = state.anim_tick.wrapping_add(1);
+            last_tick = now;
+        }
+
+        if cancel.load(Ordering::Relaxed) && !matches!(state.modal, TuiModal::Cleaning { .. }) {
+            break;
+        }
+
+        drain_worker_messages(&mut state, &rx, now);
+
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        table_state.select(match state.active_tab {
+            ActiveTab::Targets => {
+                if state.filtered_indices.is_empty() {
+                    None
+                } else {
+                    Some(state.cursor)
+                }
+            }
+            ActiveTab::Cache => {
+                if state.cache_buckets.is_empty() {
+                    None
+                } else {
+                    Some(state.cache_cursor)
+                }
+            }
+        });
+
+        guard
+            .terminal
+            .draw(|f| {
+                draw_ui(
+                    f,
+                    &state,
+                    &mut table_state,
+                    cwd.as_deref(),
+                    home.as_deref(),
+                    now_secs,
+                    now,
+                )
+            })
+            .map_err(|e| format!("failed to draw TUI frame: {e}"))?;
+
+        if state.should_quit {
+            break;
+        }
+
+        let poll_ms = if state.is_animating(now) {
+            ANIM_FRAME_MS
+        } else {
+            IDLE_POLL_MS
+        };
+
+        if event::poll(Duration::from_millis(poll_ms))
+            .map_err(|e| format!("terminal event poll failed: {e}"))?
+            && let Event::Key(key) =
+                event::read().map_err(|e| format!("failed to read key event: {e}"))?
+            && key.kind == KeyEventKind::Press
+        {
+            handle_key(
+                &mut state,
+                key,
+                &cancel,
+                &tx,
+                now_secs,
+                Instant::now(),
+                Some((&scan_config, jobs)),
+            );
+        }
+    }
+
+    drop(guard);
+
+    if let Some(summary) = &state.final_summary {
+        let mode_verb = match summary.mode {
+            CleanMode::Permanent => "Cleaned",
+            CleanMode::Trash => "Moved to Trash:",
+        };
+        if summary.failed_count > 0 {
+            eprintln!(
+                "{mode_verb} {} {}, freed {} in {} ({} failed).",
+                summary.cleaned_count,
+                summary.label,
+                format_bytes(summary.freed_bytes),
+                format_duration_ms(summary.elapsed_ms),
+                summary.failed_count
+            );
+            return Ok(1);
+        }
+        println!(
+            "{mode_verb} {} {}, freed {} in {}.",
+            summary.cleaned_count,
+            summary.label,
+            format_bytes(summary.freed_bytes),
+            format_duration_ms(summary.elapsed_ms)
+        );
+    }
+
+    Ok(0)
+}
+
+fn drain_worker_messages(state: &mut TuiState, rx: &mpsc::Receiver<WorkerMsg>, now: Instant) {
+    while let Ok(msg) = rx.try_recv() {
+        match msg {
+            WorkerMsg::ScanVisiting(path) => {
+                if state.scanning {
+                    state.scan_path = Some(path);
+                }
+            }
+            WorkerMsg::ScanFound(info) => {
+                if state.scanning {
+                    state.push_streamed_target(info, now);
+                }
+            }
+            WorkerMsg::ScanFinished(res) => {
+                state.finish_scan(res, now);
+            }
+            WorkerMsg::CacheFinished(res) => {
+                state.finish_cache_scan(res, now);
+            }
+            WorkerMsg::CleanItem {
+                label,
+                bytes,
+                removed,
+                cancelled,
+                error,
+            } => {
+                if let TuiModal::Cleaning {
+                    ref mut completed,
+                    ref mut freed_bytes,
+                    ref mut feed,
+                    ..
+                } = state.modal
+                {
+                    *completed += 1;
+                    if removed {
+                        *freed_bytes = freed_bytes.saturating_add(bytes);
+                        state.freed_anim.set_target(*freed_bytes, now);
+                    }
+                    let status = if cancelled {
+                        CleanFeedStatus::Cancelled
+                    } else if removed {
+                        CleanFeedStatus::Done
+                    } else {
+                        CleanFeedStatus::Failed
+                    };
+                    if let Some(entry) = feed
+                        .iter_mut()
+                        .find(|e| e.label == label && e.status == CleanFeedStatus::Cleaning)
+                    {
+                        entry.status = status;
+                        entry.error = error;
+                    } else {
+                        feed.push(CleanFeedEntry {
+                            label,
+                            bytes,
+                            status,
+                            error,
+                        });
+                    }
+                }
+            }
+            WorkerMsg::CleanTargetsFinished(summary) => {
+                let removed_paths: HashSet<PathBuf> = summary
+                    .results
+                    .iter()
+                    .filter(|r| r.removed)
+                    .map(|r| r.target_path.clone())
+                    .collect();
+                state
+                    .items
+                    .retain(|i| !removed_paths.contains(&i.target_path));
+                state.selected.retain(|p| !removed_paths.contains(p));
+                state.apply_filter();
+                state.sync_counter_targets(now);
+                state.freed_anim.set_target(summary.freed_bytes, now);
+                let done: DoneSummary = summary.into();
+                state.final_summary = Some(done.clone());
+                state.modal = TuiModal::Done(done);
+            }
+            WorkerMsg::CleanCacheFinished(summary) => {
+                let removed_paths: HashSet<PathBuf> = summary
+                    .results
+                    .iter()
+                    .filter(|r| r.removed)
+                    .map(|r| r.path.clone())
+                    .collect();
+                for bucket in &mut state.cache_buckets {
+                    if removed_paths.contains(&bucket.path) {
+                        bucket.exists = false;
+                        bucket.size_bytes = 0;
+                        bucket.file_count = 0;
+                    }
+                }
+                state.cache_selected.retain(|p| !removed_paths.contains(p));
+                state.sync_counter_targets(now);
+                state.freed_anim.set_target(summary.freed_bytes, now);
+                let done: DoneSummary = summary.into();
+                state.final_summary = Some(done.clone());
+                state.modal = TuiModal::Done(done);
+            }
+        }
+    }
+}
+
 fn handle_key(
     state: &mut TuiState,
     key: KeyEvent,
     cancel: &Arc<AtomicBool>,
-    worker_rx: &mut Option<mpsc::Receiver<WorkerMsg>>,
+    tx: &mpsc::Sender<WorkerMsg>,
     now_secs: u64,
+    now: Instant,
+    rescan_ctx: Option<(&ScanConfig, Option<usize>)>,
 ) {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         cancel.store(true, Ordering::Relaxed);
@@ -486,11 +1106,14 @@ fn handle_key(
             return;
         }
         TuiModal::Done(_) => {
-            if matches!(
-                key.code,
-                KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char(' ')
-            ) {
-                state.should_quit = true;
+            match key.code {
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Char(' ') => {
+                    cancel.store(false, Ordering::Relaxed);
+                    state.modal = TuiModal::None;
+                    state.status_message = Some("Cleanup complete".to_string());
+                }
+                KeyCode::Char('q') => state.should_quit = true,
+                _ => {}
             }
             return;
         }
@@ -503,58 +1126,7 @@ fn handle_key(
         TuiModal::Confirm => {
             match key.code {
                 KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    let targets = state.selected_targets();
-                    if targets.is_empty() {
-                        state.modal = TuiModal::None;
-                        return;
-                    }
-                    let total = targets.len();
-                    let mode = state.delete_mode;
-                    let profile = state.profile;
-                    let allow_locked = state.allow_locked;
-                    let cancel_bg = Arc::clone(cancel);
-                    let (tx, rx) = mpsc::channel();
-                    *worker_rx = Some(rx);
-                    state.modal = TuiModal::Cleaning {
-                        completed: 0,
-                        total,
-                        freed_bytes: 0,
-                        current: "Starting...".to_string(),
-                    };
-
-                    thread::spawn(move || {
-                        let done_count = std::sync::atomic::AtomicUsize::new(0);
-                        let freed_sum = std::sync::atomic::AtomicU64::new(0);
-                        let summary = cleaner::clean_targets(
-                            &targets,
-                            mode,
-                            profile,
-                            allow_locked,
-                            &cancel_bg,
-                            |item| {
-                                let completed = done_count.fetch_add(1, Ordering::Relaxed) + 1;
-                                let freed_bytes = if item.removed {
-                                    freed_sum.fetch_add(item.size_bytes, Ordering::Relaxed)
-                                        + item.size_bytes
-                                } else {
-                                    freed_sum.load(Ordering::Relaxed)
-                                };
-                                let current = item
-                                    .target_path
-                                    .parent()
-                                    .and_then(|p| p.file_name())
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| item.target_path.display().to_string());
-                                let _ = tx.send(WorkerMsg::Progress {
-                                    completed,
-                                    total,
-                                    freed_bytes,
-                                    current,
-                                });
-                            },
-                        );
-                        let _ = tx.send(WorkerMsg::Finished(summary));
-                    });
+                    start_clean_worker(state, cancel, tx, now);
                 }
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
                     state.modal = TuiModal::None;
@@ -591,30 +1163,154 @@ fn handle_key(
 
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => state.should_quit = true,
+        KeyCode::Tab => state.toggle_tab(now),
+        KeyCode::Char('1') => state.switch_tab(ActiveTab::Targets, now),
+        KeyCode::Char('2') => state.switch_tab(ActiveTab::Cache, now),
         KeyCode::Up | KeyCode::Char('k') => state.move_up(),
         KeyCode::Down | KeyCode::Char('j') => state.move_down(),
         KeyCode::PageUp => state.page_up(10),
         KeyCode::PageDown => state.page_down(10),
-        KeyCode::Char(' ') => state.toggle_current(),
+        KeyCode::Char(' ') => state.toggle_current_at(now),
         KeyCode::Char('a') => state.toggle_all_visible(),
         KeyCode::Char('n') => state.clear_selection(),
         KeyCode::Char('o') => state.select_older_than_days(7, now_secs),
         KeyCode::Char('s') => state.cycle_sort(),
         KeyCode::Char('t') => state.toggle_delete_mode(),
         KeyCode::Char('?') => state.toggle_help(),
-        KeyCode::Char('/') => {
+        KeyCode::Char('r') => {
+            if !state.scanning
+                && !state.cache_scanning
+                && let Some((cfg, jobs)) = rescan_ctx
+            {
+                cancel.store(false, Ordering::Relaxed);
+                state.begin_scan(now);
+                spawn_scan_workers(cfg.clone(), jobs, Arc::clone(cancel), tx.clone());
+            }
+        }
+        KeyCode::Char('/') if state.active_tab == ActiveTab::Targets => {
             state.search_active = true;
             state.status_message = None;
         }
         KeyCode::Enter => {
-            if state.selected.is_empty() {
-                state.status_message =
-                    Some("Select targets with Space (or 'a' for all)".to_string());
+            if state.active_selected_count() == 0 {
+                state.status_message = Some("Select items with Space (or 'a' for all)".to_string());
             } else {
                 state.modal = TuiModal::Confirm;
             }
         }
         _ => {}
+    }
+}
+
+fn start_clean_worker(
+    state: &mut TuiState,
+    cancel: &Arc<AtomicBool>,
+    tx: &mpsc::Sender<WorkerMsg>,
+    _now: Instant,
+) {
+    let mode = state.delete_mode;
+    cancel.store(false, Ordering::Relaxed);
+    state.freed_anim.snap(0);
+
+    match state.active_tab {
+        ActiveTab::Targets => {
+            let targets = state.selected_targets();
+            if targets.is_empty() {
+                state.modal = TuiModal::None;
+                return;
+            }
+            let feed: Vec<CleanFeedEntry> = targets
+                .iter()
+                .map(|t| CleanFeedEntry {
+                    label: t.project_name.clone(),
+                    bytes: t.reclaimable_bytes,
+                    status: CleanFeedStatus::Cleaning,
+                    error: None,
+                })
+                .collect();
+            let total = targets.len();
+            let profile = state.profile;
+            let allow_locked = state.allow_locked;
+            let cancel_bg = Arc::clone(cancel);
+            let tx_bg = tx.clone();
+
+            state.modal = TuiModal::Cleaning {
+                completed: 0,
+                total,
+                freed_bytes: 0,
+                feed,
+            };
+
+            thread::spawn(move || {
+                let summary = cleaner::clean_targets(
+                    &targets,
+                    mode,
+                    profile,
+                    allow_locked,
+                    &cancel_bg,
+                    |item| {
+                        let label = item
+                            .target_path
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| item.target_path.display().to_string());
+                        let _ = tx_bg.send(WorkerMsg::CleanItem {
+                            label,
+                            bytes: item.size_bytes,
+                            removed: item.removed,
+                            cancelled: item.cancelled,
+                            error: item.error.clone(),
+                        });
+                    },
+                );
+                let _ = tx_bg.send(WorkerMsg::CleanTargetsFinished(summary));
+            });
+        }
+        ActiveTab::Cache => {
+            let buckets = state.selected_cache_buckets();
+            let Some(cargo_home) = state.cache_home.clone() else {
+                state.modal = TuiModal::None;
+                return;
+            };
+            if buckets.is_empty() {
+                state.modal = TuiModal::None;
+                return;
+            }
+            let feed: Vec<CleanFeedEntry> = buckets
+                .iter()
+                .map(|b| CleanFeedEntry {
+                    label: b.bucket.rel_path().to_string(),
+                    bytes: b.size_bytes,
+                    status: CleanFeedStatus::Cleaning,
+                    error: None,
+                })
+                .collect();
+            let total = buckets.len();
+            let cancel_bg = Arc::clone(cancel);
+            let tx_bg = tx.clone();
+
+            state.modal = TuiModal::Cleaning {
+                completed: 0,
+                total,
+                freed_bytes: 0,
+                feed,
+            };
+
+            thread::spawn(move || {
+                let summary = cache::clean_cargo_cache(&cargo_home, &buckets, mode, &cancel_bg);
+                for item in &summary.results {
+                    let _ = tx_bg.send(WorkerMsg::CleanItem {
+                        label: item.bucket.rel_path().to_string(),
+                        bytes: item.size_bytes,
+                        removed: item.removed,
+                        cancelled: item.cancelled,
+                        error: item.error.clone(),
+                    });
+                }
+                let _ = tx_bg.send(WorkerMsg::CleanCacheFinished(summary));
+            });
+        }
     }
 }
 
@@ -625,11 +1321,17 @@ fn draw_ui(
     cwd: Option<&Path>,
     home: Option<&Path>,
     now_secs: u64,
+    now: Instant,
 ) {
     let area = f.area();
-    let show_search = state.search_active || !state.search_query.is_empty();
+    let show_scan = state.active_tab == ActiveTab::Targets && state.scanning;
+    let show_search = state.active_tab == ActiveTab::Targets
+        && (state.search_active || !state.search_query.is_empty());
 
     let mut constraints = vec![Constraint::Length(2)];
+    if show_scan {
+        constraints.push(Constraint::Length(1));
+    }
     if show_search {
         constraints.push(Constraint::Length(1));
     }
@@ -644,21 +1346,31 @@ fn draw_ui(
         .split(area);
 
     let mut ci = 0usize;
-    draw_header(f, chunks[ci], state);
+    draw_header(f, chunks[ci], state, now);
     ci += 1;
+
+    if show_scan {
+        draw_scan_bar(f, chunks[ci], state, home, now);
+        ci += 1;
+    }
 
     if show_search {
         draw_search_bar(f, chunks[ci], state);
         ci += 1;
     }
 
-    draw_table(f, chunks[ci], state, table_state, cwd, home, now_secs);
+    match state.active_tab {
+        ActiveTab::Targets => {
+            draw_targets_table(f, chunks[ci], state, table_state, cwd, home, now_secs, now)
+        }
+        ActiveTab::Cache => draw_cache_table(f, chunks[ci], state, table_state, home, now),
+    }
     ci += 1;
 
     draw_rule(f, chunks[ci]);
     ci += 1;
 
-    draw_detail_line(f, chunks[ci], state);
+    draw_detail_line(f, chunks[ci], state, now);
     ci += 1;
 
     draw_footer(f, chunks[ci], state);
@@ -670,10 +1382,10 @@ fn draw_ui(
         TuiModal::Cleaning {
             completed,
             total,
-            freed_bytes,
-            current,
-        } => draw_cleaning_modal(f, area, *completed, *total, *freed_bytes, current),
-        TuiModal::Done(summary) => draw_done_modal(f, area, summary),
+            feed,
+            ..
+        } => draw_cleaning_modal(f, area, state, *completed, *total, feed, now),
+        TuiModal::Done(summary) => draw_done_modal(f, area, summary, state.anim_tick),
     }
 }
 
@@ -688,45 +1400,69 @@ fn draw_rule(f: &mut Frame<'_>, area: Rect) {
     );
 }
 
-fn draw_header(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
+fn draw_header(f: &mut Frame<'_>, area: Rect, state: &TuiState, now: Instant) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Length(1)])
         .split(area);
 
-    let total_bytes = state.total_reclaimable_bytes();
-    let selected_count = state.selected.len();
-    let selected_bytes = state.selected_total_bytes();
+    let busy =
+        state.scanning || state.cache_scanning || matches!(state.modal, TuiModal::Cleaning { .. });
+    let brand_dot = if busy {
+        radar_frame(state.anim_tick)
+    } else {
+        "◆"
+    };
+
+    let targets_bytes = format_bytes(state.total_reclaimable_bytes());
+    let cache_label = if state.cache_scanning {
+        format!("Cache {}", spinner_frame(state.anim_tick))
+    } else {
+        format!("Cache {}", format_bytes(state.cache_total_bytes()))
+    };
+
+    let targets_style = if state.active_tab == ActiveTab::Targets {
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let cache_style = if state.active_tab == ActiveTab::Cache {
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
 
     let (mode_label, mode_color) = match state.delete_mode {
-        CleanMode::Permanent => ("[Delete]", Color::Red),
+        CleanMode::Permanent => ("[Del]", Color::Red),
         CleanMode::Trash => ("[Trash]", Color::Green),
     };
 
     let mut spans = vec![
         Span::styled(
-            "rclean",
+            format!("{brand_dot} rclean"),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
+        Span::raw("  "),
         Span::styled(
-            format!(
-                "  {} targets · {}",
-                state.items.len(),
-                format_bytes(total_bytes)
-            ),
-            Style::default().fg(Color::Gray),
+            format!("Targets {} ({targets_bytes})", state.items.len()),
+            targets_style,
         ),
+        Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
+        Span::styled(cache_label, cache_style),
     ];
 
-    if selected_count > 0 {
+    let sel_count = state.active_selected_count();
+    if sel_count > 0 {
+        let animated_sel = format_bytes(state.selected_anim.value(now));
         spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
         spans.push(Span::styled(
-            format!(
-                "{selected_count} selected ({})",
-                format_bytes(selected_bytes)
-            ),
+            format!("{sel_count} sel ({animated_sel})"),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
@@ -739,21 +1475,45 @@ fn draw_header(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
     ));
 
-    if state.profile != CleanProfile::All {
+    if state.active_tab == ActiveTab::Targets && state.sort != SortField::Size {
         spans.push(Span::styled(
-            format!(" · profile: {}", state.profile),
-            Style::default().fg(Color::Gray),
-        ));
-    }
-    if state.sort != SortField::Size {
-        spans.push(Span::styled(
-            format!(" · sort: {}", state.sort),
+            format!(" · {}", state.sort),
             Style::default().fg(Color::Gray),
         ));
     }
 
     f.render_widget(Paragraph::new(Line::from(spans)), rows[0]);
     draw_rule(f, rows[1]);
+}
+
+fn draw_scan_bar(
+    f: &mut Frame<'_>,
+    area: Rect,
+    state: &TuiState,
+    home: Option<&Path>,
+    now: Instant,
+) {
+    let spin = spinner_frame(state.anim_tick);
+    let shimmer = indeterminate_bar(state.anim_tick, 14);
+    let found = format_bytes(state.total_anim.value(now));
+    let current = state
+        .scan_path
+        .as_deref()
+        .map(|p| display_compact_path(p, None, home))
+        .unwrap_or_else(|| "starting...".to_string());
+
+    let line = Line::from(vec![
+        Span::styled(format!("{spin} "), Style::default().fg(Color::Cyan)),
+        Span::styled(shimmer, Style::default().fg(Color::Cyan)),
+        Span::styled(
+            format!("  {found}  "),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(current, Style::default().fg(Color::DarkGray)),
+    ]);
+    f.render_widget(Paragraph::new(line), area);
 }
 
 fn draw_search_bar(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
@@ -794,7 +1554,8 @@ fn format_display_location(item: &TargetInfo, cwd: Option<&Path>, home: Option<&
     display_compact_path(target_for_display, cwd, home)
 }
 
-fn draw_table(
+#[allow(clippy::too_many_arguments)]
+fn draw_targets_table(
     f: &mut Frame<'_>,
     area: Rect,
     state: &TuiState,
@@ -802,6 +1563,7 @@ fn draw_table(
     cwd: Option<&Path>,
     home: Option<&Path>,
     now_secs: u64,
+    now: Instant,
 ) {
     let header = Row::new(vec![
         Cell::from(""),
@@ -820,10 +1582,17 @@ fn draw_table(
             let is_active = view_idx == state.cursor;
             let locked_blocked = item.is_locked && !state.allow_locked;
             let is_selected = state.selected.contains(&item.target_path);
+            let is_flashing = state.flash.is_active(&item.target_path, now);
 
             let pointer = if is_active { "› " } else { "  " };
             let (check, check_color) = if locked_blocked {
                 ("[L]", Color::Red)
+            } else if is_flashing {
+                if is_selected {
+                    ("[✓]", Color::White)
+                } else {
+                    ("[ ]", Color::Cyan)
+                }
             } else if is_selected {
                 ("[✓]", Color::Green)
             } else if is_active {
@@ -843,7 +1612,7 @@ fn draw_table(
                     check,
                     Style::default()
                         .fg(check_color)
-                        .add_modifier(if is_selected {
+                        .add_modifier(if is_selected || is_flashing {
                             Modifier::BOLD
                         } else {
                             Modifier::empty()
@@ -853,6 +1622,8 @@ fn draw_table(
 
             let size_color = if locked_blocked {
                 Color::DarkGray
+            } else if is_flashing {
+                Color::White
             } else if item.reclaimable_bytes >= ONE_GIB {
                 Color::Red
             } else if item.reclaimable_bytes >= ONE_MIB_200 {
@@ -900,13 +1671,13 @@ fn draw_table(
 
             let mut project_spans = vec![Span::styled(
                 item.project_name.clone(),
-                Style::default()
-                    .fg(name_color)
-                    .add_modifier(if is_active || is_selected {
+                Style::default().fg(name_color).add_modifier(
+                    if is_active || is_selected || is_flashing {
                         Modifier::BOLD
                     } else {
                         Modifier::empty()
-                    }),
+                    },
+                ),
             )];
             if !tags.is_empty() {
                 project_spans.push(Span::styled(
@@ -939,6 +1710,22 @@ fn draw_table(
         })
         .collect();
 
+    if rows.is_empty() && !state.scanning {
+        let msg = if state.search_query.is_empty() {
+            "No Rust target directories found. Press Tab for Cargo cache or r to rescan."
+        } else {
+            "No matching targets. Press Esc to clear filter."
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                msg,
+                Style::default().fg(Color::DarkGray),
+            ))),
+            area,
+        );
+        return;
+    }
+
     let table = Table::new(
         rows,
         [
@@ -954,11 +1741,178 @@ fn draw_table(
     f.render_stateful_widget(table, area, table_state);
 }
 
-fn draw_detail_line(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
+fn draw_cache_table(
+    f: &mut Frame<'_>,
+    area: Rect,
+    state: &TuiState,
+    table_state: &mut TableState,
+    home: Option<&Path>,
+    now: Instant,
+) {
+    if state.cache_scanning {
+        let line = Line::from(vec![
+            Span::styled(
+                format!("{} ", spinner_frame(state.anim_tick)),
+                Style::default().fg(Color::Cyan),
+            ),
+            Span::styled(
+                indeterminate_bar(state.anim_tick, 18),
+                Style::default().fg(Color::Cyan),
+            ),
+            Span::styled(
+                "  Inspecting global Cargo cache...",
+                Style::default().fg(Color::Gray),
+            ),
+        ]);
+        f.render_widget(Paragraph::new(line), area);
+        return;
+    }
+
+    let header = Row::new(vec![
+        Cell::from(""),
+        Cell::from("SIZE").style(Style::default().fg(Color::DarkGray)),
+        Cell::from("FILES").style(Style::default().fg(Color::DarkGray)),
+        Cell::from("BUCKET").style(Style::default().fg(Color::DarkGray)),
+    ])
+    .height(1);
+
+    let rows: Vec<Row<'_>> = state
+        .cache_buckets
+        .iter()
+        .enumerate()
+        .map(|(idx, bucket)| {
+            let is_active = idx == state.cache_cursor;
+            let is_selected = state.cache_selected.contains(&bucket.path);
+            let is_flashing = state.flash.is_active(&bucket.path, now);
+            let empty = !bucket.exists || bucket.size_bytes == 0;
+
+            let pointer = if is_active { "› " } else { "  " };
+            let (check, check_color) = if empty {
+                ("[-]", Color::DarkGray)
+            } else if is_flashing {
+                if is_selected {
+                    ("[✓]", Color::White)
+                } else {
+                    ("[ ]", Color::Cyan)
+                }
+            } else if is_selected {
+                ("[✓]", Color::Green)
+            } else if is_active {
+                ("[ ]", Color::Gray)
+            } else {
+                ("[ ]", Color::DarkGray)
+            };
+
+            let size_text = if empty {
+                "-".to_string()
+            } else {
+                format_bytes(bucket.size_bytes)
+            };
+            let size_color = if empty {
+                Color::DarkGray
+            } else if bucket.size_bytes >= ONE_GIB {
+                Color::Red
+            } else if bucket.size_bytes >= ONE_MIB_200 {
+                Color::Yellow
+            } else {
+                Color::Cyan
+            };
+
+            let row_style = if is_active {
+                Style::default().bg(HIGHLIGHT_BG)
+            } else {
+                Style::default()
+            };
+
+            Row::new(vec![
+                Cell::from(Line::from(vec![
+                    Span::styled(
+                        pointer,
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(check, Style::default().fg(check_color)),
+                ])),
+                Cell::from(format!("{size_text:>9}")).style(Style::default().fg(size_color)),
+                Cell::from(format!("{:>8}", bucket.file_count)).style(Style::default().fg(
+                    if is_active {
+                        Color::Gray
+                    } else {
+                        Color::DarkGray
+                    },
+                )),
+                Cell::from(Line::from(vec![
+                    Span::styled(
+                        bucket.bucket.rel_path(),
+                        Style::default()
+                            .fg(if empty { Color::DarkGray } else { Color::White })
+                            .add_modifier(if is_active || is_selected {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                    Span::styled(
+                        format!("  {}", bucket.label),
+                        Style::default().fg(if is_active {
+                            Color::Gray
+                        } else {
+                            Color::DarkGray
+                        }),
+                    ),
+                ])),
+            ])
+            .style(row_style)
+        })
+        .collect();
+
+    if rows.is_empty() {
+        let cargo_hint = state
+            .cache_home
+            .as_deref()
+            .map(|p| display_compact_path(p, None, home))
+            .unwrap_or_else(|| "~/.cargo".to_string());
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!("No Cargo cache found at {cargo_hint}."),
+                Style::default().fg(Color::DarkGray),
+            ))),
+            area,
+        );
+        return;
+    }
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(6),
+            Constraint::Length(10),
+            Constraint::Length(9),
+            Constraint::Min(20),
+        ],
+    )
+    .header(header)
+    .column_spacing(1);
+
+    f.render_stateful_widget(table, area, table_state);
+}
+
+fn draw_detail_line(f: &mut Frame<'_>, area: Rect, state: &TuiState, _now: Instant) {
     let line = if let Some(msg) = &state.status_message {
         Line::from(Span::styled(
             msg.as_str(),
             Style::default().fg(Color::Yellow),
+        ))
+    } else if state.active_tab == ActiveTab::Cache {
+        let cargo_path = state
+            .cache_home
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "~/.cargo".to_string());
+        Line::from(Span::styled(
+            format!("Cargo home: {cargo_path}"),
+            Style::default().fg(Color::DarkGray),
         ))
     } else if let Some(item) = state.current_item() {
         let mut spans = vec![Span::styled(
@@ -975,11 +1929,21 @@ fn draw_detail_line(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 " · LOCKED",
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             ));
+        } else if let Some(ms) = state.scan_elapsed_ms {
+            spans.push(Span::styled(
+                format!(" · scanned in {}", format_duration_ms(ms)),
+                Style::default().fg(Color::DarkGray),
+            ));
         }
         Line::from(spans)
+    } else if state.scanning {
+        Line::from(Span::styled(
+            "Streaming targets as they are discovered...",
+            Style::default().fg(Color::DarkGray),
+        ))
     } else {
         Line::from(Span::styled(
-            "No matching targets. Press Esc to clear filter.",
+            "Press r to rescan or Tab to inspect Cargo cache.",
             Style::default().fg(Color::DarkGray),
         ))
     };
@@ -999,14 +1963,14 @@ fn draw_footer(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         ])
     } else {
         Line::from(vec![
+            key_span("Tab"),
+            label_span(" switch  "),
             key_span("Space"),
             label_span(" select  "),
             key_span("a"),
             label_span(" all  "),
             key_span("t"),
-            label_span(" trash/del  "),
-            key_span("/"),
-            label_span(" filter  "),
+            label_span(" mode  "),
             key_span("Enter"),
             label_span(" clean  "),
             key_span("?"),
@@ -1033,17 +1997,21 @@ fn label_span(text: &'static str) -> Span<'static> {
 }
 
 fn draw_help_modal(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let popup = centered_fixed_rect(58, 13, area);
+    let popup = centered_fixed_rect(58, 15, area);
     f.render_widget(Clear, popup);
 
     let mut lines = vec![
+        Line::from(vec![
+            key_span("  Tab / 1 2 "),
+            label_span("Switch Targets / Cargo Cache"),
+        ]),
         Line::from(vec![
             key_span("  ↑/↓ j/k   "),
             label_span("Move cursor (PgUp/PgDn jump 10)"),
         ]),
         Line::from(vec![
             key_span("  Space     "),
-            label_span("Toggle selected target"),
+            label_span("Toggle selected item"),
         ]),
         Line::from(vec![
             key_span("  a / n     "),
@@ -1055,7 +2023,7 @@ fn draw_help_modal(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         ]),
         Line::from(vec![
             key_span("  /         "),
-            label_span("Live search filter"),
+            label_span("Live search filter (Targets)"),
         ]),
         Line::from(vec![
             key_span("  s         "),
@@ -1066,12 +2034,18 @@ fn draw_help_modal(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             label_span("Switch Trash / Permanent delete"),
         ]),
         Line::from(vec![
+            key_span("  r         "),
+            label_span("Rescan targets and Cargo cache"),
+        ]),
+        Line::from(vec![
             key_span("  Enter     "),
-            label_span("Confirm & clean selected targets"),
+            label_span("Confirm & clean selected items"),
         ]),
     ];
 
-    if let Some(item) = state.current_item() {
+    if state.active_tab == ActiveTab::Targets
+        && let Some(item) = state.current_item()
+    {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             format!("  {}  ({} files)", item.project_name, item.file_count),
@@ -1088,7 +2062,7 @@ fn draw_help_modal(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     }
 
     let block = Block::default()
-        .title(" Help (press Esc or ? to close) ")
+        .title(" Help (Esc / ? to close) ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan));
@@ -1105,6 +2079,19 @@ fn draw_confirm_modal(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         CleanMode::Permanent => ("PERMANENTLY DELETE", Color::Red),
     };
 
+    let (count, bytes, noun) = match state.active_tab {
+        ActiveTab::Targets => (
+            state.selected.len(),
+            state.selected_total_bytes(),
+            "target(s)",
+        ),
+        ActiveTab::Cache => (
+            state.cache_selected.len(),
+            state.cache_selected_total_bytes(),
+            "cache bucket(s)",
+        ),
+    };
+
     let lines = vec![
         Line::from(""),
         Line::from(vec![
@@ -1113,22 +2100,23 @@ fn draw_confirm_modal(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 action_label,
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ),
-            Span::raw(format!(" {} target(s)", state.selected.len())),
+            Span::raw(format!(" {count} {noun}")),
         ]),
         Line::from(vec![
             Span::styled(
-                format!(
-                    "Reclaimable: {}",
-                    format_bytes(state.selected_total_bytes())
-                ),
+                format!("Reclaimable: {}", format_bytes(bytes)),
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                format!("  ·  profile: {}", state.profile),
-                Style::default().fg(Color::Gray),
-            ),
+            if state.active_tab == ActiveTab::Targets {
+                Span::styled(
+                    format!("  ·  profile: {}", state.profile),
+                    Style::default().fg(Color::Gray),
+                )
+            } else {
+                Span::raw("")
+            },
         ]),
         Line::from(""),
         Line::from(vec![
@@ -1156,16 +2144,19 @@ fn draw_confirm_modal(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
 fn draw_cleaning_modal(
     f: &mut Frame<'_>,
     area: Rect,
+    state: &TuiState,
     completed: usize,
     total: usize,
-    freed_bytes: u64,
-    current: &str,
+    feed: &[CleanFeedEntry],
+    now: Instant,
 ) {
-    let popup = centered_fixed_rect(56, 7, area);
+    let feed_rows = feed.len().min(6);
+    let height = (6 + feed_rows).clamp(8, 12) as u16;
+    let popup = centered_fixed_rect(60, height, area);
     f.render_widget(Clear, popup);
 
     let block = Block::default()
-        .title(" Cleaning... ")
+        .title(format!(" {} Cleaning... ", spinner_frame(state.anim_tick)))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan));
@@ -1173,49 +2164,94 @@ fn draw_cleaning_modal(
     let inner = block.inner(popup);
     f.render_widget(block, popup);
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(2),
-            Constraint::Length(1),
-            Constraint::Min(0),
-        ])
-        .split(inner);
-
     let ratio = if total == 0 {
         1.0
     } else {
         (completed as f64 / total as f64).clamp(0.0, 1.0)
     };
+    let bar_w = inner.width.saturating_sub(20).clamp(10, 34) as usize;
+    let bar = smooth_progress_bar(ratio, bar_w);
+    let freed_str = format_bytes(state.freed_anim.value(now));
 
-    f.render_widget(
-        Paragraph::new(format!("Removing: {current}")).alignment(Alignment::Center),
-        chunks[0],
-    );
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(bar, Style::default().fg(Color::Cyan)),
+            Span::styled(
+                format!("  {completed}/{total}  "),
+                Style::default().fg(Color::White),
+            ),
+            Span::styled(
+                freed_str,
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+    ];
 
-    let gauge = Gauge::default()
-        .gauge_style(Style::default().fg(Color::Green).bg(HIGHLIGHT_BG))
-        .ratio(ratio)
-        .label(format!(
-            "{completed}/{total} ({} freed)",
-            format_bytes(freed_bytes)
-        ));
-    f.render_widget(gauge, chunks[1]);
+    // Show finished items first (most recent) plus active items up to 6 lines.
+    let mut shown = 0usize;
+    for entry in feed
+        .iter()
+        .filter(|e| e.status == CleanFeedStatus::Cleaning)
+    {
+        if shown >= 6 {
+            break;
+        }
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("  {} ", spinner_frame(state.anim_tick)),
+                Style::default().fg(Color::Cyan),
+            ),
+            Span::styled(&entry.label, Style::default().fg(Color::White)),
+            Span::styled(
+                format!("  {}", format_bytes(entry.bytes)),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+        shown += 1;
+    }
 
-    f.render_widget(
-        Paragraph::new("Press Esc to cancel remaining items")
-            .style(Style::default().fg(Color::DarkGray))
-            .alignment(Alignment::Center),
-        chunks[2],
-    );
+    for entry in feed
+        .iter()
+        .rev()
+        .filter(|e| e.status != CleanFeedStatus::Cleaning)
+    {
+        if shown >= 6 {
+            break;
+        }
+        let (glyph, color) = match entry.status {
+            CleanFeedStatus::Done => ("✓", Color::Green),
+            CleanFeedStatus::Failed => ("✗", Color::Red),
+            CleanFeedStatus::Cancelled => ("○", Color::DarkGray),
+            CleanFeedStatus::Cleaning => ("⠋", Color::Cyan),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {glyph} "), Style::default().fg(color)),
+            Span::styled(&entry.label, Style::default().fg(Color::Gray)),
+            Span::styled(
+                format!("  {}", format_bytes(entry.bytes)),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+        shown += 1;
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Esc to cancel remaining items",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_done_modal(f: &mut Frame<'_>, area: Rect, summary: &CleanSummary) {
-    let popup = centered_fixed_rect(54, 7, area);
+fn draw_done_modal(f: &mut Frame<'_>, area: Rect, summary: &DoneSummary, tick: u64) {
+    let popup = centered_fixed_rect(54, 8, area);
     f.render_widget(Clear, popup);
 
-    let title_color = if summary.failed_count > 0 {
+    let title_color = if summary.failed_count > 0 || summary.cancelled_count > 0 {
         Color::Yellow
     } else {
         Color::Green
@@ -1225,18 +2261,28 @@ fn draw_done_modal(f: &mut Frame<'_>, area: Rect, summary: &CleanSummary) {
         CleanMode::Permanent => "Cleaned",
         CleanMode::Trash => "Moved to Trash",
     };
+    let sparkle = sparkle_frame(tick / 2);
 
     let mut lines = vec![
         Line::from(""),
-        Line::from(Span::styled(
-            format!("{verb} {} target(s)", summary.cleaned_count),
-            Style::default()
-                .fg(title_color)
-                .add_modifier(Modifier::BOLD),
-        )),
+        Line::from(vec![
+            Span::styled(
+                format!("{sparkle} "),
+                Style::default()
+                    .fg(title_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("Freed {}", format_bytes(summary.freed_bytes)),
+                Style::default()
+                    .fg(title_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
         Line::from(format!(
-            "Freed {} in {}",
-            format_bytes(summary.freed_bytes),
+            "{verb} {} {} in {}",
+            summary.cleaned_count,
+            summary.label,
             format_duration_ms(summary.elapsed_ms)
         )),
     ];
@@ -1253,7 +2299,12 @@ fn draw_done_modal(f: &mut Frame<'_>, area: Rect, summary: &CleanSummary) {
         lines.push(Line::from(""));
     }
 
-    lines.push(Line::from(vec![key_span("Enter/q"), label_span(" exit")]));
+    lines.push(Line::from(vec![
+        key_span("Enter"),
+        label_span(" continue   "),
+        key_span("q"),
+        label_span(" quit"),
+    ]));
 
     let block = Block::default()
         .title(" Done ")
@@ -1280,6 +2331,7 @@ fn centered_fixed_rect(max_width: u16, height: u16, area: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::CacheBucket;
     use crate::scanner::ProfileBreakdown;
 
     fn sample_item(name: &str, bytes: u64, age_secs: u64, locked: bool) -> TargetInfo {
@@ -1298,6 +2350,18 @@ mod tests {
         }
     }
 
+    fn default_opts() -> TuiOptions {
+        TuiOptions {
+            sort: SortField::Size,
+            delete_mode: CleanMode::Permanent,
+            profile: CleanProfile::All,
+            allow_locked: false,
+            locked_skipped_count: 0,
+            protected_skipped_count: 0,
+            kept_recent_count: 0,
+        }
+    }
+
     #[test]
     fn tui_state_selection_navigation_and_locked_guard() {
         let now = 10_000_000;
@@ -1307,21 +2371,10 @@ mod tests {
             sample_item("gamma", 200, now - 20 * 86_400, false),
         ];
 
-        let mut state = TuiState::new(
-            items,
-            TuiOptions {
-                sort: SortField::Size,
-                delete_mode: CleanMode::Permanent,
-                profile: CleanProfile::All,
-                allow_locked: false,
-                locked_skipped_count: 1,
-                protected_skipped_count: 0,
-                kept_recent_count: 0,
-            },
-        );
+        let mut state = TuiState::new(items, default_opts());
 
         assert_eq!(state.current_item().unwrap().project_name, "beta");
-        state.toggle_current(); // locked: must not select
+        state.toggle_current();
         assert!(state.selected.is_empty());
 
         state.move_down();
@@ -1331,13 +2384,13 @@ mod tests {
         assert_eq!(state.selected_total_bytes(), 500);
 
         state.toggle_all_visible();
-        assert_eq!(state.selected.len(), 2); // selects alpha & gamma, skips locked beta
+        assert_eq!(state.selected.len(), 2);
 
         state.toggle_all_visible();
-        assert!(state.selected.is_empty()); // second press clears all
+        assert!(state.selected.is_empty());
 
         state.select_older_than_days(7, now);
-        assert_eq!(state.selected.len(), 2); // alpha and gamma
+        assert_eq!(state.selected.len(), 2);
     }
 
     #[test]
@@ -1346,18 +2399,7 @@ mod tests {
             sample_item("zeta", 100, 300, false),
             sample_item("alpha", 500, 100, false),
         ];
-        let mut state = TuiState::new(
-            items,
-            TuiOptions {
-                sort: SortField::Size,
-                delete_mode: CleanMode::Permanent,
-                profile: CleanProfile::All,
-                allow_locked: false,
-                locked_skipped_count: 0,
-                protected_skipped_count: 0,
-                kept_recent_count: 0,
-            },
-        );
+        let mut state = TuiState::new(items, default_opts());
 
         state.search_query = "zet".to_string();
         state.apply_filter();
@@ -1366,7 +2408,7 @@ mod tests {
 
         state.search_query.clear();
         state.apply_filter();
-        state.cycle_sort(); // Size -> Age
+        state.cycle_sort();
         assert_eq!(state.sort, SortField::Age);
         assert_eq!(state.current_item().unwrap().project_name, "alpha");
 
@@ -1377,5 +2419,78 @@ mod tests {
         assert!(matches!(state.modal, TuiModal::Help));
         state.toggle_help();
         assert!(matches!(state.modal, TuiModal::None));
+    }
+
+    #[test]
+    fn tui_state_streams_targets_and_manages_cache_tab() {
+        let t0 = Instant::now();
+        let mut state = TuiState::new(Vec::new(), default_opts());
+        state.begin_scan(t0);
+        assert!(state.scanning);
+        assert!(state.is_animating(t0));
+
+        let a = sample_item("alpha", 1024, 100, false);
+        let b = sample_item("beta", 2048, 200, false);
+        state.push_streamed_target(a.clone(), t0);
+        state.push_streamed_target(a.clone(), t0); // deduplicated
+        state.push_streamed_target(b.clone(), t0);
+        assert_eq!(state.items.len(), 2);
+        assert_eq!(state.current_item().unwrap().project_name, "beta");
+
+        state.finish_scan(
+            ScanResult {
+                targets: vec![b, a],
+                warnings: Vec::new(),
+                filtered_out_count: 0,
+                locked_skipped_count: 0,
+                protected_skipped_count: 0,
+                kept_recent_count: 0,
+                total_size_bytes: 3072,
+                total_reclaimable_bytes: 3072,
+                cancelled: false,
+                elapsed_ms: 42,
+            },
+            t0,
+        );
+        assert!(!state.scanning);
+        assert_eq!(state.scan_elapsed_ms, Some(42));
+
+        // Cache tab workflow.
+        state.finish_cache_scan(
+            CacheScanResult {
+                cargo_home: PathBuf::from("/fake/.cargo"),
+                buckets: vec![
+                    CacheBucketInfo {
+                        bucket: CacheBucket::RegistryCache,
+                        label: CacheBucket::RegistryCache.label(),
+                        path: PathBuf::from("/fake/.cargo/registry/cache"),
+                        exists: true,
+                        size_bytes: 4096,
+                        file_count: 10,
+                    },
+                    CacheBucketInfo {
+                        bucket: CacheBucket::GitDb,
+                        label: CacheBucket::GitDb.label(),
+                        path: PathBuf::from("/fake/.cargo/git/db"),
+                        exists: false,
+                        size_bytes: 0,
+                        file_count: 0,
+                    },
+                ],
+                total_size_bytes: 4096,
+                elapsed_ms: 5,
+            },
+            t0,
+        );
+        state.switch_tab(ActiveTab::Cache, t0);
+        state.toggle_current_at(t0);
+        assert_eq!(state.cache_selected.len(), 1);
+        assert_eq!(state.cache_selected_total_bytes(), 4096);
+        assert!(state.flash.any_active(t0));
+
+        // Empty bucket cannot be selected.
+        state.move_down();
+        state.toggle_current_at(t0);
+        assert_eq!(state.cache_selected.len(), 1);
     }
 }

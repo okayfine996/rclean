@@ -10,21 +10,20 @@
 **rclean** 是一个快速、安全、带极简全屏 TUI 的 Rust 构建产物与 Cargo 全局缓存清理工具。
 
 ```text
-rclean  8 targets · 23.0 GB  ·  3 selected (15.9 GB)  [Trash]
+◆ rclean  Targets 3 (9.58 GB) │ Cache 2.84 GB  ·  2 sel (8.73 GB)  [Trash]
 ────────────────────────────────────────────────────────────────────────────
           SIZE       AGE  PROJECT
-› [✓]  11.6 GB   20d ago  retrofit-rs-project [ws]  ~/OpenBot/Shared/retrofit-rs-project
-  [ ]  4.79 GB   10m ago  blaze [ws]  ~/workspace/blaze
-  [✓]  4.27 GB   17d ago  mysql-query-studio  ~/OpenBot/Shared/mysql-query-studio
-  [ ]   797 MB  just now  rclean  .
+› [✓]  5.20 GB   13m ago  blaze [ws]  ~/workspace/blaze
+  [✓]  3.53 GB  just now  tabula [custom]  ~/workspace/Tabula/target
+  [ ]   865 MB  just now  rclean  .
 ────────────────────────────────────────────────────────────────────────────
-debug 9.20 GB · release 2.10 GB · inc 3.85 GB
-Space select  a all  t trash/del  / filter  Enter clean  ? help  q quit
+debug 6.10 GB · release 2.40 GB · inc 1.08 GB
+Tab switch  Space select  a all  t mode  Enter clean  ? help  q quit
 ```
 
 ## 核心特性
 
-- **极简全屏 TUI + 智能 CLI 双模式**：在终端直接运行 `rclean` 自动进入 TUI 勾选清理；传入 `-y`、`--dry-run`、`--json`、`--quiet`、`--no-tui` 或处于管道时自动切换为精致的 CLI 表格模式。
+- **极简动态 TUI + 智能 CLI 双模式**：秒开界面，内置类 Mole 的交互动画（雷达状态点、扫描扫光条、缓动滚动数字、勾选高亮反馈、实时清理项目流、完成闪光提示），并把 `Targets` 与 `Cargo Cache` 集成到同一界面（`Tab` 一键切换）。传入 `-y`、`--dry-run`、`--json`、`--quiet`、`--no-tui` 或处于管道时自动切换为精致的 CLI 表格模式。
 - **默认扫描用户主目录 + 当前目录**：不传参数直接运行 `rclean` 即扫描 `~` 与当前目录 `.`（若当前目录就是 `~` 则自动去重），并自动跳过主目录下的系统与媒体目录（`Library`、`Applications`、`Movies`、`Music`、`Pictures`、`Downloads`、`AppData` 等）。
 - **安全防误删**：
   - 严格校验 `Cargo.toml` 与真实目录属性，**绝不跟随或删除符号链接**，不会误删 Maven/Java `target`。
@@ -96,14 +95,16 @@ rclean --dry-run --json ~/workspace
 
 | 按键 | 功能 |
 | --- | --- |
+| `Tab` / `1` / `2` | 切换 `Targets` 与 `Cargo Cache` 标签页 |
 | `↑` / `↓` 或 `j` / `k` | 上下移动光标（支持 `PageUp` / `PageDown`） |
 | `Space` | 勾选 / 取消当前项目（锁定项目不可选） |
-| `a` | 智能全选 / 取消全选当前可见项目 |
+| `a` | 智能全选 / 取消全选当前可见可选项 |
 | `n` | 清空勾选 |
 | `o` | 一键勾选超过 7 天未修改的可见项目 |
-| `/` | 实时搜索过滤（`Enter` 应用，`Esc` 清空并退出） |
+| `/` | 实时搜索过滤（`Targets` 页；`Enter` 应用，`Esc` 清空并退出） |
 | `s` | 切换排序方式（`size` → `age` → `name` → `files`） |
 | `t` | 切换删除模式（永久删除 / 移入废纸篓） |
+| `r` | 重新扫描目标目录与全局 Cargo 缓存（带动画） |
 | `Enter` | 打开确认弹窗并开始并行清理 |
 | `?` | 查看完整快捷键与当前项目的 `doc` / `other` 细分信息 |
 | `q` / `Esc` / `Ctrl+C` | 退出（清理中按 `Esc` 可取消剩余任务） |

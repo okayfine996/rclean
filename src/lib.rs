@@ -6,6 +6,7 @@
 //! - Re-validates each target immediately before deletion and supports moving items to the OS Trash.
 //!
 //! # Modules
+//! - [`anim`] — Pure animation primitives (spinners, shimmer bars, ease-out counters, flash timers).
 //! - [`cli`] — Command-line arguments, subcommands, and human-readable size parsing.
 //! - [`config`] — Persistent TOML configuration loading, tilde expansion, and CLI merging.
 //! - [`scanner`] — Parallel discovery, custom `build.target-dir` detection, lock checks, and profile breakdowns.
@@ -14,6 +15,7 @@
 //! - [`mod@format`] — Compact path display, tables with usage bars, and JSON report schemas.
 //! - [`tui`] — Minimalist full-screen interactive terminal UI built with `ratatui`.
 
+pub mod anim;
 pub mod cache;
 pub mod cleaner;
 pub mod cli;
@@ -37,7 +39,7 @@ use crate::format::{
     render_target_table,
 };
 use crate::scanner::{ScanConfig, ScanResult};
-use crate::tui::{TuiOptions, TuiState};
+use crate::tui::TuiOptions;
 
 /// Terminal capabilities injected into [`run_with_io`] for testability.
 #[derive(Debug, Clone, Copy)]
@@ -361,7 +363,6 @@ fn handle_clean<R: BufRead, W: Write, E: Write>(
         enabled: io_ctx.stderr_is_tty && !cli.no_color && !no_color_env && !cli.json,
     };
 
-    let pool = build_pool(cli.jobs)?;
     let delete_mode = if settings.trash {
         CleanMode::Trash
     } else {
@@ -381,6 +382,28 @@ fn handle_clean<R: BufRead, W: Write, E: Write>(
         profile: cli.profile,
         sort: settings.sort,
     };
+
+    let cwd = std::env::current_dir().ok();
+
+    if use_tui {
+        return tui::run_tui_interactive(
+            scan_config,
+            TuiOptions {
+                sort: settings.sort,
+                delete_mode,
+                profile: cli.profile,
+                allow_locked: cli.include_locked,
+                locked_skipped_count: 0,
+                protected_skipped_count: 0,
+                kept_recent_count: 0,
+            },
+            cwd,
+            cli.jobs,
+            cancel,
+        );
+    }
+
+    let pool = build_pool(cli.jobs)?;
 
     let show_progress = io_ctx.stderr_is_tty && !cli.quiet && !cli.json;
     let home_dir = dirs::home_dir();
@@ -413,7 +436,7 @@ fn handle_clean<R: BufRead, W: Write, E: Write>(
     };
 
     let scan_result = run_in_pool(pool.as_ref(), || {
-        scanner::scan_targets_with_options(&scan_config, &cancel, use_tui)
+        scanner::scan_targets_with_options(&scan_config, &cancel, false)
     });
 
     if let Some(pb) = spinner {
@@ -491,24 +514,6 @@ fn handle_clean<R: BufRead, W: Write, E: Write>(
             }
         }
         return Ok(0);
-    }
-
-    let cwd = std::env::current_dir().ok();
-
-    if use_tui {
-        let state = TuiState::new(
-            scan_result.targets,
-            TuiOptions {
-                sort: settings.sort,
-                delete_mode,
-                profile: cli.profile,
-                allow_locked: cli.include_locked,
-                locked_skipped_count: scan_result.locked_skipped_count,
-                protected_skipped_count: scan_result.protected_skipped_count,
-                kept_recent_count: scan_result.kept_recent_count,
-            },
-        );
-        return tui::run_tui(state, cwd, cancel);
     }
 
     let now_secs = SystemTime::now()

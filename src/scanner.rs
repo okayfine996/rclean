@@ -265,6 +265,15 @@ pub fn matches_pattern(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Incremental event emitted during [`scan_targets_streaming`].
+#[derive(Debug, Clone)]
+pub enum ScanProgress {
+    /// Directory currently being traversed (throttled).
+    Visiting(PathBuf),
+    /// A target directory finished sizing and passed initial checks.
+    Found(TargetInfo),
+}
+
 /// Scans configured roots using default CLI filtering (locked targets excluded unless `--include-locked`).
 pub fn scan_targets(config: &ScanConfig, cancel: &AtomicBool) -> ScanResult {
     scan_targets_with_options(config, cancel, false)
@@ -281,13 +290,27 @@ pub fn scan_targets_with_options(
     cancel: &AtomicBool,
     keep_locked_in_list: bool,
 ) -> ScanResult {
+    scan_targets_streaming(config, cancel, keep_locked_in_list, |_| {})
+}
+
+/// Scans configured roots like [`scan_targets_with_options`] while streaming
+/// [`ScanProgress`] events so interactive UIs can render live progress.
+pub fn scan_targets_streaming<F>(
+    config: &ScanConfig,
+    cancel: &AtomicBool,
+    keep_locked_in_list: bool,
+    on_progress: F,
+) -> ScanResult
+where
+    F: Fn(ScanProgress) + Send + Sync,
+{
     let start = Instant::now();
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let (discovered, mut warnings, mut cancelled) = discover_targets(config, cancel);
+    let (discovered, mut warnings, mut cancelled) = discover_targets(config, cancel, &on_progress);
     if cancelled {
         return ScanResult {
             targets: Vec::new(),
@@ -309,7 +332,15 @@ pub fn scan_targets_with_options(
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            Some(inspect_target(item, config.profile))
+            let (info, item_warnings) = inspect_target(item, config.profile);
+            let skip_protected = is_protected(&info, &config.protected_paths);
+            let skip_locked = info.is_locked && !config.include_locked && !keep_locked_in_list;
+            let skip_empty_profile =
+                config.profile != CleanProfile::All && info.reclaimable_bytes == 0;
+            if !skip_protected && !skip_locked && !skip_empty_profile {
+                on_progress(ScanProgress::Found(info.clone()));
+            }
+            Some((info, item_warnings))
         })
         .collect();
 
@@ -457,14 +488,19 @@ fn is_protected(info: &TargetInfo, protected_paths: &[PathBuf]) -> bool {
     })
 }
 
-fn discover_targets(
+fn discover_targets<F>(
     config: &ScanConfig,
     cancel: &AtomicBool,
-) -> (Vec<DiscoveredTarget>, Vec<ScanWarning>, bool) {
+    on_progress: &F,
+) -> (Vec<DiscoveredTarget>, Vec<ScanWarning>, bool)
+where
+    F: Fn(ScanProgress) + Sync,
+{
     let mut warnings = Vec::new();
     let mut seen_canonical = HashSet::new();
     let mut targets = Vec::new();
     let mut cancelled = false;
+    let mut visited = 0usize;
     let home_dir = dirs::home_dir().map(|h| fs::canonicalize(&h).unwrap_or(h));
 
     for root in &config.roots {
@@ -511,6 +547,11 @@ fn discover_targets(
 
             if !entry.file_type().is_dir() {
                 continue;
+            }
+
+            visited = visited.wrapping_add(1);
+            if visited % 32 == 1 {
+                on_progress(ScanProgress::Visiting(entry.path().to_path_buf()));
             }
 
             if entry.depth() > 0 {
@@ -1094,6 +1135,38 @@ mod tests {
         assert!(is_home_system_dir(&direct_downloads, Some(&fake_home)));
         assert!(!is_home_system_dir(&nested_pictures, Some(&fake_home)));
         assert!(!is_home_system_dir(&direct_library, None));
+    }
+
+    #[test]
+    fn streaming_scan_emits_visiting_and_found_events() {
+        use std::sync::Mutex;
+
+        let tmp = TempDir::new().unwrap();
+        make_rust_project(tmp.path(), "alpha", "alpha", 128);
+        make_rust_project(tmp.path(), "beta", "beta", 256);
+
+        let cancel = AtomicBool::new(false);
+        let events = Mutex::new(Vec::new());
+        let res = scan_targets_streaming(
+            &default_config(vec![tmp.path().to_path_buf()]),
+            &cancel,
+            true,
+            |ev| events.lock().unwrap().push(ev),
+        );
+
+        let events = events.into_inner().unwrap();
+        let visiting_count = events
+            .iter()
+            .filter(|e| matches!(e, ScanProgress::Visiting(_)))
+            .count();
+        let found_count = events
+            .iter()
+            .filter(|e| matches!(e, ScanProgress::Found(_)))
+            .count();
+
+        assert!(visiting_count >= 1);
+        assert_eq!(found_count, 2);
+        assert_eq!(res.targets.len(), 2);
     }
 
     #[cfg(unix)]

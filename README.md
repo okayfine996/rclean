@@ -10,21 +10,20 @@
 A fast, safe, interactive CLI & TUI cleaner for Rust Cargo `target` directories and global Cargo caches.
 
 ```text
-rclean  8 targets · 23.0 GB  ·  3 selected (15.9 GB)  [Trash]
+◆ rclean  Targets 3 (9.58 GB) │ Cache 2.84 GB  ·  2 sel (8.73 GB)  [Trash]
 ────────────────────────────────────────────────────────────────────────────
           SIZE       AGE  PROJECT
-› [✓]  11.6 GB   20d ago  retrofit-rs-project [ws]  ~/OpenBot/Shared/retrofit-rs-project
-  [ ]  4.79 GB   10m ago  blaze [ws]  ~/workspace/blaze
-  [✓]  4.27 GB   17d ago  mysql-query-studio  ~/OpenBot/Shared/mysql-query-studio
-  [ ]   797 MB  just now  rclean  .
+› [✓]  5.20 GB   13m ago  blaze [ws]  ~/workspace/blaze
+  [✓]  3.53 GB  just now  tabula [custom]  ~/workspace/Tabula/target
+  [ ]   865 MB  just now  rclean  .
 ────────────────────────────────────────────────────────────────────────────
-debug 9.20 GB · release 2.10 GB · inc 3.85 GB
-Space select  a all  t trash/del  / filter  Enter clean  ? help  q quit
+debug 6.10 GB · release 2.40 GB · inc 1.08 GB
+Tab switch  Space select  a all  t mode  Enter clean  ? help  q quit
 ```
 
 ## Features
 
-- **Minimalist TUI + Smart CLI**: Launches a clean, borderless full-screen TUI in interactive terminals, and automatically switches to table/script CLI mode when piped or passed `-y`, `--dry-run`, `--json`, `--quiet`, or `--no-tui`.
+- **Minimalist Animated TUI + Smart CLI**: Opens instantly with live streaming scan, Mole-inspired animations (rotating radar dot, sweeping shimmer bar, rolling ease-out byte counters, selection flash, live cleaning item stream, sparkle completion summary), and unified `Targets` + `Cargo Cache` tabs (`Tab` to switch). Automatically falls back to table/script CLI mode when piped or passed `-y`, `--dry-run`, `--json`, `--quiet`, or `--no-tui`.
 - **Smart Home Scanning**: Running `rclean` with no arguments scans `~` plus the current directory `.` automatically while skipping OS system and media folders under home (`Library`, `Applications`, `Movies`, `Music`, `Pictures`, `Downloads`, `AppData`, etc.).
 - **Safety First**:
   - Strictly validates `Cargo.toml` and directory metadata — **never follows or deletes symlinks**, and ignores Maven/Java `target` folders.
@@ -96,14 +95,16 @@ rclean --dry-run --json ~/workspace
 
 | Key | Action |
 | --- | --- |
+| `Tab` / `1` / `2` | Switch between `Targets` and `Cargo Cache` tabs |
 | `↑` / `↓` or `j` / `k` | Move cursor (`PageUp` / `PageDown` jumps 10) |
-| `Space` | Toggle current target (locked projects cannot be selected) |
-| `a` | Smart toggle-all visible unlocked targets |
+| `Space` | Toggle current item (locked projects cannot be selected) |
+| `a` | Smart toggle-all visible selectable items |
 | `n` | Clear selection |
 | `o` | Select visible targets older than 7 days |
-| `/` | Live search filter (`Enter` apply, `Esc` clear & exit) |
+| `/` | Live search filter (`Targets` tab; `Enter` apply, `Esc` clear) |
 | `s` | Cycle sort (`size` → `age` → `name` → `files`) |
 | `t` | Switch Trash / Permanent delete mode |
+| `r` | Rescan targets and global Cargo cache with live animation |
 | `Enter` | Open confirmation modal and start parallel cleanup |
 | `?` | Show full shortcut help and `doc` / `other` breakdown |
 | `q` / `Esc` / `Ctrl+C` | Quit (press `Esc` during cleanup to cancel remaining work) |
