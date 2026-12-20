@@ -9,17 +9,7 @@
 
 **rclean** 是一个快速、安全、带极简全屏 TUI 的 Rust 构建产物与 Cargo 全局缓存清理工具。
 
-```text
-◆ rclean  Targets 3 (9.58 GB) │ Cache 2.84 GB  ·  2 sel (8.73 GB)  [Trash]
-────────────────────────────────────────────────────────────────────────────
-          SIZE       AGE  PROJECT
-› [✓]  5.20 GB   13m ago  blaze [ws]  ~/workspace/blaze
-  [✓]  3.53 GB  just now  tabula [custom]  ~/workspace/Tabula/target
-  [ ]   865 MB  just now  rclean  .
-────────────────────────────────────────────────────────────────────────────
-debug 6.10 GB · release 2.40 GB · inc 1.08 GB
-Tab switch  Space select  a all  t mode  Enter clean  ? help  q quit
-```
+![rclean demo](assets/demo.gif)
 
 ## 核心特性
 
