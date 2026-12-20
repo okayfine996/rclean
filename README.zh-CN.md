@@ -53,6 +53,14 @@ brew tap okayfine996/tap
 brew install rclean
 ```
 
+升级或卸载：
+
+```sh
+brew upgrade rclean
+brew uninstall rclean
+brew untap okayfine996/tap   # 可选：移除 Tap
+```
+
 ### 方式 2：一键安装脚本（macOS / Linux）
 
 ```sh

@@ -53,6 +53,14 @@ brew tap okayfine996/tap
 brew install rclean
 ```
 
+Upgrade or uninstall:
+
+```sh
+brew upgrade rclean
+brew uninstall rclean
+brew untap okayfine996/tap   # optional: remove the tap
+```
+
 ### Prebuilt Binary (macOS / Linux)
 
 ```sh
