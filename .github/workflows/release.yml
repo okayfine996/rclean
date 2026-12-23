@@ -35,20 +35,20 @@ jobs:
       - name: Package archive (Unix)
         if: runner.os != 'Windows'
         run: |
-          tar -czf "rclean-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" \
-            -C "target/${{ matrix.target }}/release" rclean \
+          tar -czf "xclean-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" \
+            -C "target/${{ matrix.target }}/release" xclean \
             -C "${{ github.workspace }}" README.md LICENSE-MIT LICENSE-APACHE
       - name: Package archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Compress-Archive -Path "target/${{ matrix.target }}/release/rclean.exe", "README.md", "LICENSE-MIT", "LICENSE-APACHE" `
-            -DestinationPath "rclean-${{ github.ref_name }}-${{ matrix.target }}.zip"
+          Compress-Archive -Path "target/${{ matrix.target }}/release/xclean.exe", "README.md", "LICENSE-MIT", "LICENSE-APACHE" `
+            -DestinationPath "xclean-${{ github.ref_name }}-${{ matrix.target }}.zip"
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
-          path: rclean-${{ github.ref_name }}-${{ matrix.target }}.*
+          path: xclean-${{ github.ref_name }}-${{ matrix.target }}.*
 
   publish:
     name: Publish GitHub Release
@@ -64,21 +64,21 @@ jobs:
         with:
           merge-multiple: true
       - name: Generate SHA256SUMS.txt
-        run: sha256sum rclean-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+        run: sha256sum xclean-* > SHA256SUMS.txt && cat SHA256SUMS.txt
       - name: Render Homebrew formula
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          sh repo/scripts/render-homebrew-formula.sh "$VERSION" SHA256SUMS.txt > rclean.rb
-          cat rclean.rb
+          sh repo/scripts/render-homebrew-formula.sh "$VERSION" SHA256SUMS.txt > xclean.rb
+          cat xclean.rb
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
-            rclean-*.tar.gz
-            rclean-*.zip
+            xclean-*.tar.gz
+            xclean-*.zip
             SHA256SUMS.txt
-            rclean.rb
+            xclean.rb
       - name: Update Homebrew tap
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
@@ -86,12 +86,12 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/okayfine996/homebrew-tap.git" tap
-          cp rclean.rb tap/Formula/rclean.rb
+          cp xclean.rb tap/Formula/xclean.rb
           cd tap
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if ! git diff --quiet Formula/rclean.rb; then
-            git add Formula/rclean.rb
-            git commit -m "rclean ${VERSION}"
+          if ! git diff --quiet Formula/xclean.rb; then
+            git add Formula/xclean.rb
+            git commit -m "xclean ${VERSION}"
             git push origin main
           fi

@@ -1,137 +1,134 @@
-# rclean
+# xclean
 
 [English](README.md) | **简体中文**
 
-[![CI](https://github.com/okayfine996/rclean/actions/workflows/ci.yml/badge.svg)](https://github.com/okayfine996/rclean/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/okayfine996/rclean)](https://github.com/okayfine996/rclean/releases)
+[![CI](https://github.com/okayfine996/xclean/actions/workflows/ci.yml/badge.svg)](https://github.com/okayfine996/xclean/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/okayfine996/xclean)](https://github.com/okayfine996/xclean/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![MSRV](https://img.shields.io/badge/MSRV-1.89%2B-orange.svg)](Cargo.toml)
 
-**rclean** 是一个快速、安全、带极简全屏 TUI 的 Rust 构建产物与 Cargo 全局缓存清理工具。
+**xclean** 是一个快速、安全、带极简全屏 TUI 的多语言开发构建产物与全局缓存清理工具。*（原名 `rclean`。）*
 
-![rclean demo](assets/demo.gif)
+![xclean demo](assets/demo.gif)
+
+## 支持的语言生态
+
+| 生态 | 项目标识文件 | 可清理产物目录 | 全局缓存 (`xclean cache`) |
+| --- | --- | --- | --- |
+| **Rust** | `Cargo.toml` | `target`（支持自定义 `build.target-dir`） | `cargo/registry-cache`, `cargo/registry-src`, `cargo/git-checkouts`, `cargo/git-db` |
+| **Node / Web** | `package.json` | `node_modules`, `.next`, `.nuxt`, `.turbo`, `.svelte-kit`, `.parcel-cache`, `.astro`, `.vite`, `.angular` | `npm-cache`, `pnpm-store`, `yarn-cache` |
+| **Python** | `pyproject.toml`, `setup.py`, `setup.cfg`, `requirements.txt`, `Pipfile`, `poetry.lock`, `uv.lock` | `.venv`, `venv`（需含 `pyvenv.cfg` 或 `python` 可执行文件）, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox` | `pip-cache`, `uv-cache` |
+| **Java / Kotlin** | `pom.xml`, `build.gradle`, `build.gradle.kts`, `settings.gradle*` | `target`（Maven）, `build`, `.gradle`（Gradle） | `gradle-cache`, `maven-repo` |
+| **Swift / Xcode** | `Package.swift`, `Podfile`, `*.xcodeproj`, `*.xcworkspace` | `.build`, `.swiftpm`, `Pods` | `xcode-derived-data` |
+| **C / C++** | `CMakeLists.txt` | `build`（需含 `CMakeCache.txt`）, `cmake-build-*` | — |
+| **Zig** | `build.zig` | `zig-out`, `.zig-cache`, `zig-cache` | — |
+| **Flutter / Dart** | `pubspec.yaml` | `build`, `.dart_tool` | — |
+| **.NET** | `*.csproj`, `*.fsproj`, `*.vbproj` | `obj`, `bin`（需存在 `obj/` 或 `bin/Debug` / `bin/Release`） | — |
+| **Go** | — | — | `go-build-cache`, `go-mod-cache`（自动处理只读权限） |
 
 ## 核心特性
 
-- **极简动态 TUI + 智能 CLI 双模式**：秒开界面，内置类 Mole 的交互动画（雷达状态点、扫描扫光条、缓动滚动数字、勾选高亮反馈、实时清理项目流、完成闪光提示），并把 `Targets` 与 `Cargo Cache` 集成到同一界面（`Tab` 一键切换）。传入 `-y`、`--dry-run`、`--json`、`--quiet`、`--no-tui` 或处于管道时自动切换为精致的 CLI 表格模式。
-- **默认扫描用户主目录 + 当前目录**：不传参数直接运行 `rclean` 即扫描 `~` 与当前目录 `.`（若当前目录就是 `~` 则自动去重），并自动跳过主目录下的系统与媒体目录（`Library`、`Applications`、`Movies`、`Music`、`Pictures`、`Downloads`、`AppData` 等）。
+- **极简动态 TUI + 智能 CLI 双模式**：秒开界面，内置类 Mole 的交互动画（雷达状态点、扫描扫光条、缓动滚动数字、勾选高亮反馈、实时清理项目流、完成闪光提示），并将 `Projects` 与 `Caches` 集成到同一界面（`Tab` 一键切换，`l` 循环筛选语言）。传入 `-y`、`--dry-run`、`--json`、`--quiet`、`--no-tui` 或处于管道时自动切换为表格 CLI 模式。
+- **默认扫描用户主目录 + 当前目录**：不传参数直接运行 `xclean` 即扫描 `~` 与当前目录 `.`（若当前目录就是 `~` 则自动去重），默认覆盖所有主流语言生态，并自动跳过系统与媒体目录（`Library`、`Applications`、`Movies`、`Music`、`Pictures`、`Downloads`、`AppData` 等）。
+- **多语言 Monorepo 支持**：同一目录同时包含 `Cargo.toml` 与 `package.json` 时会分别识别为 `[rust]` 和 `[node]` 两个独立条目；隐藏产物目录（`.venv`、`.next`、`.build`、`.gradle`、`.dart_tool`）无需 `--include-hidden` 即可发现。
 - **安全防误删**：
-  - 严格校验 `Cargo.toml` 与真实目录属性，**绝不跟随或删除符号链接**，不会误删 Maven/Java `target`。
-  - 自动检测 `.cargo-lock` 文件锁，**默认跳过正在编译中的项目**（`--include-locked` 可显式覆盖）。
-  - 支持 `--trash` 移入系统废纸篓/回收站，降低误删风险。
-  - 删除前二次校验，避免扫描到删除之间路径被替换。
-- **精准洞察**：
-  - 识别 Cargo `[workspace]` 与 `.cargo/config.toml` 中的自定义 `build.target-dir`。
-  - 统计 `debug` / `release` / `doc` / `incremental` / `other` 各分量体积，并支持 `--profile` 定向清理。
-  - Unix 下自动对硬链接去重，避免虚高估算可释放空间。
-- **持久化配置与规则**：支持 `config.toml` 配置默认目录、过滤条件、保护清单 `protected` 与默认删除模式。
-- **全局 Cargo 缓存清理**：内置 `rclean cache` 子命令，可单独查看和清理 `registry/cache`、`registry/src`、`git/checkouts`、`git/db`。
+  - 严格校验项目标识文件与真实目录属性，**绝不跟随或删除符号链接**。
+  - 拒绝清理模糊目录（无 `pyvenv.cfg` 的 `venv`、无 `CMakeCache.txt` 的 `build/`、无标识的 `target/`）。
+  - 自动检测 Rust `.cargo-lock` 文件锁，**默认跳过正在编译中的 Cargo 项目**（`--include-locked` 可显式覆盖）。
+  - 支持 `--trash` 移入系统废纸篓/回收站，并在删除前对每个路径做二次校验。
+- **精准灵活**：
+  - 支持 `--lang` 按生态筛选，`--min-size`、`--older-than`、`--keep-recent`、`--exclude`、`protected` 保护列表。
+  - Unix 下自动对硬链接去重；Rust 项目支持 `debug` / `release` / `doc` / `incremental` 分量统计与 `--profile` 定向清理。
 - **工程化完备**：支持 `Ctrl+C` 优雅中断（退出码 `130`）、5 种 Shell 自动补全、结构化 JSON 输出。
 
 ## 安装
 
-### 方式 1：Homebrew（macOS / Linux，推荐）
+### Homebrew（macOS / Linux，推荐）
 
 ```sh
-brew install okayfine996/tap/rclean
+brew install okayfine996/tap/xclean
 ```
 
-或先添加 Tap：
+### 一键安装脚本（macOS / Linux）
 
 ```sh
-brew tap okayfine996/tap
-brew install rclean
+curl -fsSL https://raw.githubusercontent.com/okayfine996/xclean/main/install.sh | sh
 ```
 
-升级或卸载：
+### Cargo 安装
 
 ```sh
-brew upgrade rclean
-brew uninstall rclean
-brew untap okayfine996/tap   # 可选：移除 Tap
+cargo install --git https://github.com/okayfine996/xclean
 ```
 
-### 方式 2：一键安装脚本（macOS / Linux）
+### 从源码构建
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/okayfine996/rclean/main/install.sh | sh
-```
-
-### 方式 3：Cargo 安装
-
-```sh
-cargo install --git https://github.com/okayfine996/rclean
-```
-
-### 方式 4：GitHub Releases 预编译包
-
-前往 [Releases](https://github.com/okayfine996/rclean/releases) 下载对应平台（macOS Apple Silicon / Intel、Linux `x86_64`、Windows `x86_64`）压缩包，附带 `SHA256SUMS.txt` 校验文件。
-
-### 方式 5：从源码构建
-
-```sh
-git clone https://github.com/okayfine996/rclean.git
-cd rclean
+git clone https://github.com/okayfine996/xclean.git
+cd xclean
 ./install.sh --from-source
 ```
 
 ## 快速上手
 
 ```sh
-# 在终端直接启动全屏 TUI（默认扫描用户主目录 ~ 与当前目录 .）
-rclean
+# 在终端直接启动全屏 TUI（默认扫描 ~ 与 . 的全部主流语言项目）
+xclean
 
 # 仅扫描当前工作目录
-rclean .
+xclean .
 
-# 仅预览可清理目录与体积分布，不执行删除
-rclean --dry-run ~/workspace
+# 按语言筛选预览
+xclean --lang rust,node --dry-run ~/workspace
+xclean -l python,cpp ~/workspace
 
-# 一键将 7 天前且大于 500MB 的 target 移入废纸篓（保留最近 2 个项目）
-rclean --trash --min-size 500MB --older-than 7 --keep-recent 2 -y ~/workspace
+# 一键将 7 天前且大于 500MB 的产物移入废纸篓（保留最近 2 个项目）
+xclean --trash --min-size 500MB --older-than 7 --keep-recent 2 -y ~/workspace
 
-# 仅清理 debug 或 incremental 缓存，保留 release 产物
-rclean --profile debug -y ~/workspace
-rclean --profile incremental -y ~/workspace
+# 仅清理 Rust debug 缓存，保留 release 产物
+xclean --lang rust --profile debug -y ~/workspace
 
-# 查看或清理全局 Cargo 缓存
-rclean cache --dry-run
-rclean cache --only registry-cache,git-checkouts -y
+# 查看或清理全局开发缓存
+xclean cache --dry-run
+xclean cache --lang node,python --dry-run
+xclean cache --only cargo-registry-cache,npm-cache,uv-cache -y
 
 # 输出 JSON 报告（脚本/CI 集成）
-rclean --dry-run --json ~/workspace
+xclean --dry-run --json ~/workspace
 ```
 
 ## TUI 快捷键
 
 | 按键 | 功能 |
 | --- | --- |
-| `Tab` / `1` / `2` | 切换 `Targets` 与 `Cargo Cache` 标签页 |
+| `Tab` / `1` / `2` | 切换 `Projects` 与 `Caches` 标签页 |
 | `↑` / `↓` 或 `j` / `k` | 上下移动光标（支持 `PageUp` / `PageDown`） |
-| `Space` | 勾选 / 取消当前项目（锁定项目不可选） |
+| `l` | 在已发现的语言生态间循环筛选（`Projects` 页） |
+| `Space` | 勾选 / 取消当前项目（锁定 Rust 项目不可选） |
 | `a` | 智能全选 / 取消全选当前可见可选项 |
 | `n` | 清空勾选 |
 | `o` | 一键勾选超过 7 天未修改的可见项目 |
-| `/` | 实时搜索过滤（`Targets` 页；`Enter` 应用，`Esc` 清空并退出） |
+| `/` | 实时搜索过滤（匹配项目名、路径或语言） |
 | `s` | 切换排序方式（`size` → `age` → `name` → `files`） |
 | `t` | 切换删除模式（永久删除 / 移入废纸篓） |
-| `r` | 重新扫描目标目录与全局 Cargo 缓存（带动画） |
+| `r` | 重新扫描项目与全局缓存（带动画） |
 | `Enter` | 打开确认弹窗并开始并行清理 |
-| `?` | 查看完整快捷键与当前项目的 `doc` / `other` 细分信息 |
+| `?` | 查看完整快捷键与当前项目详情 |
 | `q` / `Esc` / `Ctrl+C` | 退出（清理中按 `Esc` 可取消剩余任务） |
 
 ## 配置文件
 
 ```sh
-rclean config init   # 生成默认配置文件
-rclean config path   # 查看默认配置文件路径
-rclean config show   # 查看当前生效配置
+xclean config init   # 生成默认配置文件
+xclean config path   # 查看默认配置文件路径
+xclean config show   # 查看当前生效配置
 ```
 
 示例 `config.toml`：
 
 ```toml
 default_paths = ["~/workspace", "~/projects"]
+default_langs = ["rust", "node", "python"]   # 留空 = 全部支持生态
 trash = true
 min_size = "100MB"
 older_than_days = 7
@@ -142,38 +139,39 @@ protected = ["~/workspace/production-core"]
 include_hidden = false
 ```
 
-可通过环境变量 `RCLEAN_CONFIG` 或 `--config <PATH>` 指定自定义配置，或用 `--no-config` 忽略配置文件。
+可通过环境变量 `XCLEAN_CONFIG` 或 `--config <PATH>` 指定自定义配置，或用 `--no-config` 忽略配置文件。
 
 ## Shell 自动补全
 
 ```sh
 # Zsh
-rclean completions zsh > "${ZDOTDIR:-$HOME}/.zfunc/_rclean"
+xclean completions zsh > "${ZDOTDIR:-$HOME}/.zfunc/_xclean"
 
 # Bash
-rclean completions bash > ~/.local/share/bash-completion/completions/rclean
+xclean completions bash > ~/.local/share/bash-completion/completions/xclean
 
 # Fish
-rclean completions fish > ~/.config/fish/completions/rclean.fish
+xclean completions fish > ~/.config/fish/completions/xclean.fish
 ```
 
 ## 常用参数
 
 | 参数 | 说明 |
 | --- | --- |
-| `[PATHS]...` | 要扫描的根目录或直接指定的 `target` 路径；未指定且未配置 `default_paths` 时默认扫描用户主目录 `~` 与当前目录 `.`（自动跳过 `Library`、`Applications`、`Movies`、`Music`、`Pictures`、`Downloads`、`AppData` 等系统/媒体目录） |
+| `[PATHS]...` | 要扫描的根目录或直接指定的产物路径；未指定且未配置 `default_paths` 时默认扫描 `~` 与 `.` |
+| `-l, --lang <ECOSYSTEM>` | 仅扫描/清理指定生态（逗号分隔或可重复：`rust`、`node`、`python`、`java`、`swift`、`cpp`、`zig`、`flutter`、`dotnet`、`go`） |
 | `-i, --interactive` | 强制进入全屏 TUI（要求 TTY） |
 | `--no-tui` | 强制使用经典 CLI 模式 |
 | `-y, --yes` | 跳过确认提示直接执行 |
 | `-n, --dry-run` | 仅预览，不删除任何文件 |
 | `--trash` | 移入系统废纸篓而非永久删除 |
-| `-p, --profile <PROFILE>` | 仅清理 `all` / `debug` / `release` / `doc` / `incremental` |
+| `-p, --profile <PROFILE>` | 仅清理 Rust `all` / `debug` / `release` / `doc` / `incremental` |
 | `-d, --max-depth <N>` | 最大遍历深度 |
 | `-m, --min-size <SIZE>` | 最小可回收体积（1024 进制：`B`/`K`/`M`/`G`/`T`） |
-| `-o, --older-than <DAYS>` | 仅包含至少 `N` 天未修改的 target |
+| `-o, --older-than <DAYS>` | 仅包含至少 `N` 天未修改的项目 |
 | `-k, --keep-recent <N>` | 始终保留最近修改的 `N` 个项目 |
 | `-e, --exclude <PATTERN>` | 排除目录名或 `*` 通配符（可重复） |
-| `--include-hidden` | 遍历隐藏目录（仍跳过 `.git`/`.hg`/`.svn`/`node_modules`） |
+| `--include-hidden` | 遍历隐藏目录（仍跳过 `.git`/`.hg`/`.svn`） |
 | `--include-locked` | 允许清理被 Cargo `.cargo-lock` 锁定的目录 |
 | `--sort <FIELD>` | 排序：`size` / `age` / `name` / `files` |
 | `-j, --jobs <N>` | 并行工作线程数（>= 1） |

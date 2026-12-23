@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a bug or unexpected behavior in rclean
+description: Report a bug or unexpected behavior in xclean
 title: "[Bug]: "
 labels: ["bug"]
 body:
@@ -13,9 +13,9 @@ body:
   - type: input
     id: version
     attributes:
-      label: rclean version
-      description: Output of `rclean --version`
-      placeholder: "rclean 0.1.0"
+      label: xclean version
+      description: Output of `xclean --version`
+      placeholder: "xclean 0.2.0"
     validations:
       required: true
   - type: dropdown

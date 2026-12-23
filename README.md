@@ -1,31 +1,47 @@
-# rclean
+# xclean
 
 **English** | [简体中文](README.zh-CN.md)
 
-[![CI](https://github.com/okayfine996/rclean/actions/workflows/ci.yml/badge.svg)](https://github.com/okayfine996/rclean/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/okayfine996/rclean)](https://github.com/okayfine996/rclean/releases)
+[![CI](https://github.com/okayfine996/xclean/actions/workflows/ci.yml/badge.svg)](https://github.com/okayfine996/xclean/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/okayfine996/xclean)](https://github.com/okayfine996/xclean/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![MSRV](https://img.shields.io/badge/MSRV-1.89%2B-orange.svg)](Cargo.toml)
 
-A fast, safe, interactive CLI & TUI cleaner for Rust Cargo `target` directories and global Cargo caches.
+A fast, safe, interactive CLI & TUI cleaner for multi-language developer build artifacts and global package caches. *(Formerly `rclean`.)*
 
-![rclean demo](assets/demo.gif)
+![xclean demo](assets/demo.gif)
+
+## Supported Ecosystems
+
+| Ecosystem | Project Markers | Detected Artifacts | Global Caches (`xclean cache`) |
+| --- | --- | --- | --- |
+| **Rust** | `Cargo.toml` | `target` (incl. custom `build.target-dir`) | `cargo/registry-cache`, `cargo/registry-src`, `cargo/git-checkouts`, `cargo/git-db` |
+| **Node / Web** | `package.json` | `node_modules`, `.next`, `.nuxt`, `.turbo`, `.svelte-kit`, `.parcel-cache`, `.astro`, `.vite`, `.angular` | `npm-cache`, `pnpm-store`, `yarn-cache` |
+| **Python** | `pyproject.toml`, `setup.py`, `setup.cfg`, `requirements.txt`, `Pipfile`, `poetry.lock`, `uv.lock` | `.venv`, `venv` *(requires `pyvenv.cfg` or `python` binary)*, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox` | `pip-cache`, `uv-cache` |
+| **Java / Kotlin** | `pom.xml`, `build.gradle`, `build.gradle.kts`, `settings.gradle*` | `target` (Maven), `build`, `.gradle` (Gradle) | `gradle-cache`, `maven-repo` |
+| **Swift / Xcode** | `Package.swift`, `Podfile`, `*.xcodeproj`, `*.xcworkspace` | `.build`, `.swiftpm`, `Pods` | `xcode-derived-data` |
+| **C / C++** | `CMakeLists.txt` | `build` *(requires `CMakeCache.txt`)*, `cmake-build-*` | — |
+| **Zig** | `build.zig` | `zig-out`, `.zig-cache`, `zig-cache` | — |
+| **Flutter / Dart** | `pubspec.yaml` | `build`, `.dart_tool` | — |
+| **.NET** | `*.csproj`, `*.fsproj`, `*.vbproj` | `obj`, `bin` *(when `obj/` or `bin/Debug` or `bin/Release` exists)* | — |
+| **Go** | — | — | `go-build-cache`, `go-mod-cache` *(handles read-only files)* |
 
 ## Features
 
-- **Minimalist Animated TUI + Smart CLI**: Opens instantly with live streaming scan, Mole-inspired animations (rotating radar dot, sweeping shimmer bar, rolling ease-out byte counters, selection flash, live cleaning item stream, sparkle completion summary), and unified `Targets` + `Cargo Cache` tabs (`Tab` to switch). Automatically falls back to table/script CLI mode when piped or passed `-y`, `--dry-run`, `--json`, `--quiet`, or `--no-tui`.
-- **Smart Home Scanning**: Running `rclean` with no arguments scans `~` plus the current directory `.` automatically while skipping OS system and media folders under home (`Library`, `Applications`, `Movies`, `Music`, `Pictures`, `Downloads`, `AppData`, etc.).
+- **Minimalist Animated TUI + Smart CLI**: Opens instantly with live streaming scan, Mole-inspired animations (rotating radar dot, sweeping shimmer bar, rolling ease-out byte counters, selection flash, live cleaning item stream, sparkle completion summary), and unified `Projects` + `Caches` tabs (`Tab` to switch, `l` to cycle language filter). Automatically falls back to table/script CLI mode when piped or passed `-y`, `--dry-run`, `--json`, `--quiet`, or `--no-tui`.
+- **Smart Home Scanning**: Running `xclean` with no arguments scans `~` plus the current directory `.` automatically across all supported ecosystems while skipping OS system and media folders under home (`Library`, `Applications`, `Movies`, `Music`, `Pictures`, `Downloads`, `AppData`, etc.).
+- **Polyglot Monorepo Friendly**: A directory containing both `Cargo.toml` and `package.json` produces separate, independently selectable entries (`[rust]` and `[node]`). Hidden artifact dirs (`.venv`, `.next`, `.build`, `.gradle`, `.dart_tool`) are discovered even without `--include-hidden`.
 - **Safety First**:
-  - Strictly validates `Cargo.toml` and directory metadata — **never follows or deletes symlinks**, and ignores Maven/Java `target` folders.
-  - Detects active `.cargo-lock` locks and **skips projects currently being built** by default (`--include-locked` overrides).
+  - Strictly validates project markers and real directory metadata — **never follows or deletes symlinks**.
+  - Refuses to clean ambiguous folders (`venv` without `pyvenv.cfg`, CMake `build/` without `CMakeCache.txt`, unmarked `target/`).
+  - Detects active Rust `.cargo-lock` locks and **skips Cargo projects currently being built** by default (`--include-locked` overrides).
   - Optional `--trash` mode moves artifacts to the OS Trash / Recycle Bin instead of permanent deletion.
-  - Re-validates every path immediately before removal.
+  - Re-validates every artifact path immediately before removal.
 - **Accurate & Flexible**:
   - Detects Cargo `[workspace]` roots and custom `build.target-dir` from `.cargo/config.toml`.
-  - Deduplicates Unix hard links and avoids double-counting nested `target` folders.
-  - Breaks down `debug`, `release`, `doc`, `incremental`, and `other` sizes and supports `--profile` cleanup.
-  - Supports `--min-size`, `--older-than`, `--keep-recent`, wildcard `--exclude`, and persistent `protected` paths.
-- **Global Cargo Cache**: Built-in `rclean cache` subcommand to inspect and clean `registry/cache`, `registry/src`, `git/checkouts`, and `git/db`.
+  - Deduplicates Unix hard links and prunes inside heavy artifact trees.
+  - Breaks down Rust `debug`, `release`, `doc`, `incremental`, and `other` sizes and supports `--profile` cleanup.
+  - Supports `--lang`, `--min-size`, `--older-than`, `--keep-recent`, wildcard `--exclude`, and persistent `protected` paths.
 - **Script & CI Friendly**: Structured `--json` output, 5 shell completions, `Ctrl+C` graceful cancellation (exit code `130`), and `NO_COLOR` support.
 
 ## Installation
@@ -33,105 +49,89 @@ A fast, safe, interactive CLI & TUI cleaner for Rust Cargo `target` directories 
 ### Homebrew (macOS / Linux)
 
 ```sh
-brew install okayfine996/tap/rclean
-```
-
-Or tap first:
-
-```sh
-brew tap okayfine996/tap
-brew install rclean
-```
-
-Upgrade or uninstall:
-
-```sh
-brew upgrade rclean
-brew uninstall rclean
-brew untap okayfine996/tap   # optional: remove the tap
+brew install okayfine996/tap/xclean
 ```
 
 ### Prebuilt Binary (macOS / Linux)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/okayfine996/rclean/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/okayfine996/xclean/main/install.sh | sh
 ```
 
 ### Cargo
 
 ```sh
-cargo install --git https://github.com/okayfine996/rclean
+cargo install --git https://github.com/okayfine996/xclean
 ```
-
-### From GitHub Releases
-
-Download the prebuilt archive (with `SHA256SUMS.txt`) for macOS (Apple Silicon / Intel), Linux (`x86_64`), or Windows (`x86_64`) from [Releases](https://github.com/okayfine996/rclean/releases).
 
 ### From Source
 
 ```sh
-git clone https://github.com/okayfine996/rclean.git
-cd rclean
+git clone https://github.com/okayfine996/xclean.git
+cd xclean
 ./install.sh --from-source
 ```
 
 ## Quickstart
 
 ```sh
-# Launch full-screen TUI (scans ~ and current directory . by default)
-rclean
+# Launch full-screen TUI (scans ~ and current directory . across all ecosystems)
+xclean
 
 # Scan only the current directory
-rclean .
+xclean .
 
-# Preview targets without deleting anything
-rclean --dry-run ~/workspace
+# Filter to specific languages
+xclean --lang rust,node --dry-run ~/workspace
+xclean -l python,cpp ~/workspace
 
-# Move targets >500MB and older than 7 days to Trash, keeping the 2 most recent projects
-rclean --trash --min-size 500MB --older-than 7 --keep-recent 2 -y ~/workspace
+# Move artifacts >500MB and older than 7 days to Trash, keeping the 2 most recent projects
+xclean --trash --min-size 500MB --older-than 7 --keep-recent 2 -y ~/workspace
 
-# Clean only debug or incremental artifacts while keeping release builds
-rclean --profile debug -y ~/workspace
-rclean --profile incremental -y ~/workspace
+# Clean only Rust debug or incremental artifacts while keeping release builds
+xclean --lang rust --profile debug -y ~/workspace
 
-# Inspect or clean global Cargo cache ($CARGO_HOME / ~/.cargo)
-rclean cache --dry-run
-rclean cache --only registry-cache,git-checkouts -y
+# Inspect or clean global developer caches across all ecosystems
+xclean cache --dry-run
+xclean cache --lang node,python --dry-run
+xclean cache --only cargo-registry-cache,npm-cache,uv-cache -y
 
 # Machine-readable JSON output
-rclean --dry-run --json ~/workspace
+xclean --dry-run --json ~/workspace
 ```
 
 ## TUI Shortcuts
 
 | Key | Action |
 | --- | --- |
-| `Tab` / `1` / `2` | Switch between `Targets` and `Cargo Cache` tabs |
+| `Tab` / `1` / `2` | Switch between `Projects` and `Caches` tabs |
 | `↑` / `↓` or `j` / `k` | Move cursor (`PageUp` / `PageDown` jumps 10) |
-| `Space` | Toggle current item (locked projects cannot be selected) |
+| `l` | Cycle language filter across discovered ecosystems (`Projects` tab) |
+| `Space` | Toggle current item (locked Rust projects cannot be selected) |
 | `a` | Smart toggle-all visible selectable items |
 | `n` | Clear selection |
-| `o` | Select visible targets older than 7 days |
-| `/` | Live search filter (`Targets` tab; `Enter` apply, `Esc` clear) |
+| `o` | Select visible projects older than 7 days |
+| `/` | Live search filter (`Projects` tab; matches name, path, or language) |
 | `s` | Cycle sort (`size` → `age` → `name` → `files`) |
 | `t` | Switch Trash / Permanent delete mode |
-| `r` | Rescan targets and global Cargo cache with live animation |
+| `r` | Rescan projects and global caches with live animation |
 | `Enter` | Open confirmation modal and start parallel cleanup |
-| `?` | Show full shortcut help and `doc` / `other` breakdown |
+| `?` | Show full shortcut help and detail breakdown |
 | `q` / `Esc` / `Ctrl+C` | Quit (press `Esc` during cleanup to cancel remaining work) |
 
 ## Configuration
 
 ```sh
-rclean config init   # Write a starter config.toml
-rclean config path   # Print the default config path
-rclean config show   # Show effective configuration
+xclean config init   # Write a starter config.toml
+xclean config path   # Print the default config path
+xclean config show   # Show effective configuration
 ```
 
 Example `config.toml`:
 
 ```toml
 default_paths = ["~/workspace", "~/projects"]
+default_langs = ["rust", "node", "python"]   # empty = all supported ecosystems
 trash = true
 min_size = "100MB"
 older_than_days = 7
@@ -142,39 +142,40 @@ protected = ["~/workspace/production-core"]
 include_hidden = false
 ```
 
-Override with `--config <PATH>` or `RCLEAN_CONFIG`, or bypass with `--no-config`.
+Override with `--config <PATH>` or `XCLEAN_CONFIG`, or bypass with `--no-config`.
 
 ## Shell Completions
 
 ```sh
 # Zsh
-rclean completions zsh > "${ZDOTDIR:-$HOME}/.zfunc/_rclean"
+xclean completions zsh > "${ZDOTDIR:-$HOME}/.zfunc/_xclean"
 
 # Bash
-rclean completions bash > ~/.local/share/bash-completion/completions/rclean
+xclean completions bash > ~/.local/share/bash-completion/completions/xclean
 
 # Fish
-rclean completions fish > ~/.config/fish/completions/rclean.fish
+xclean completions fish > ~/.config/fish/completions/xclean.fish
 ```
 
 ## CLI Flags
 
 | Flag | Description |
 | --- | --- |
-| `[PATHS]...` | Root directories or direct `target` paths (defaults to `~` and `.` when unset and unconfigured) |
+| `[PATHS]...` | Root directories or direct artifact paths (defaults to `~` and `.` when unset and unconfigured) |
+| `-l, --lang <ECOSYSTEM>` | Limit scan/cache to specific ecosystems (comma-separated or repeatable: `rust`, `node`, `python`, `java`, `swift`, `cpp`, `zig`, `flutter`, `dotnet`, `go`) |
 | `-i, --interactive` | Force full-screen TUI mode (requires a TTY) |
 | `--no-tui` | Force classic CLI mode |
 | `-y, --yes` | Skip confirmation prompt and delete immediately |
 | `-n, --dry-run` | Preview matching directories without deleting |
 | `--trash` | Move artifacts to OS Trash / Recycle Bin |
-| `-p, --profile <PROFILE>` | Clean `all` / `debug` / `release` / `doc` / `incremental` |
+| `-p, --profile <PROFILE>` | Clean Rust `all` / `debug` / `release` / `doc` / `incremental` |
 | `-d, --max-depth <N>` | Maximum traversal depth |
 | `-m, --min-size <SIZE>` | Minimum reclaimable size (1024-based: `B`/`K`/`M`/`G`/`T`) |
-| `-o, --older-than <DAYS>` | Only targets unmodified for at least `N` days |
+| `-o, --older-than <DAYS>` | Only projects unmodified for at least `N` days |
 | `-k, --keep-recent <N>` | Keep the `N` most recently modified projects |
 | `-e, --exclude <PATTERN>` | Exclude directory names or `*` wildcard patterns |
-| `--include-hidden` | Traverse hidden dirs (still skips `.git`/`.hg`/`.svn`/`node_modules`) |
-| `--include-locked` | Allow cleaning targets locked by Cargo `.cargo-lock` |
+| `--include-hidden` | Traverse hidden dirs (still skips `.git`/`.hg`/`.svn`) |
+| `--include-locked` | Allow cleaning Rust targets locked by `.cargo-lock` |
 | `--sort <FIELD>` | Sort order: `size` / `age` / `name` / `files` |
 | `-j, --jobs <N>` | Parallel worker threads (`>= 1`) |
 | `-q, --quiet` | Suppress table output; print errors and concise result |

@@ -1,11 +1,26 @@
 # Changelog
 
-All notable changes to `rclean` will be documented in this file.
+All notable changes to `xclean` (formerly `rclean`) will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [0.2.0] - 2026-12-23
+
+### Added
+- Multi-language project artifact discovery & cleanup (`src/ecosystem.rs`): **Rust**, **Node/Web**, **Python**, **Java/Kotlin** (Maven & Gradle), **Swift/Xcode** (SPM & CocoaPods), **C/C++** (CMake), **Zig**, **Flutter/Dart**, and **.NET**.
+- Polyglot monorepo support (e.g. a directory containing both `Cargo.toml` and `package.json` yields separate `[rust]` and `[node]` entries).
+- Automatic discovery of hidden artifact directories (`.venv`, `.next`, `.build`, `.gradle`, `.dart_tool`) even without `--include-hidden`.
+- Strict safety verification for ambiguous artifact names (`venv` requires `pyvenv.cfg` or `python` binary, CMake `build/` requires `CMakeCache.txt`, `.NET` `bin/` requires `obj/` or `bin/Debug`/`bin/Release`, `target/` requires `Cargo.toml` or `pom.xml`).
+- Global developer cache cleanup (`xclean cache`) expanded to 14 buckets across Cargo, npm/pnpm/yarn, pip/uv, Gradle/Maven, Go (`go-build-cache` / `go-mod-cache` with read-only removal), and Xcode `DerivedData`.
+- Language filter flag (`-l` / `--lang`), config option `default_langs`, colored `LANG` column in CLI tables, colored ecosystem badges in TUI, and `l` shortcut to cycle language filters in the TUI.
+
+### Changed
+- Renamed package, binary, config directory, env var, and Homebrew formula from `rclean` / `RCLEAN_CONFIG` to `xclean` / `XCLEAN_CONFIG`.
+- TUI tabs renamed to `Projects` and `Caches`; empty cache buckets are hidden from the `Caches` tab.
+- Maven `pom.xml` + `target` is now recognized as a valid Java target (use `--lang rust` to scan Rust only).
 
 ## [0.1.2] - 2026-12-19
 
@@ -39,7 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Graceful `Ctrl+C` cancellation across scan, clean, cache, and TUI flows (exit code `130`).
 - Dual licensing (`MIT OR Apache-2.0`), bilingual docs (`README.md` / `README.zh-CN.md`), community templates, CI, automated multi-platform releases with `SHA256SUMS.txt`, and cross-platform `install.sh`.
 
-[Unreleased]: https://github.com/okayfine996/rclean/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/okayfine996/xclean/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/okayfine996/xclean/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/okayfine996/rclean/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/okayfine996/rclean/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/okayfine996/rclean/releases/tag/v0.1.0

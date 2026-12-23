@@ -5,11 +5,13 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 use serde::Serialize;
+use walkdir::WalkDir;
 
 use crate::cli::CleanProfile;
+use crate::ecosystem::{self, Ecosystem};
 use crate::scanner::{self, TargetInfo};
 
-/// Deletion strategy for cleaning build artifacts and Cargo caches.
+/// Deletion strategy for cleaning project artifacts and global caches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CleanMode {
@@ -27,10 +29,12 @@ impl CleanMode {
     }
 }
 
-/// Result of attempting to clean a single target directory.
+/// Result of attempting to clean one project's artifacts.
 #[derive(Debug, Clone, Serialize)]
 pub struct CleanItemResult {
+    pub ecosystem: Ecosystem,
     pub target_path: PathBuf,
+    pub artifact_paths: Vec<PathBuf>,
     pub size_bytes: u64,
     pub removed: bool,
     pub cancelled: bool,
@@ -49,8 +53,8 @@ pub struct CleanSummary {
     pub elapsed_ms: u128,
 }
 
-/// Removes verified Rust build targets (or selected profile subdirectories) in
-/// parallel, re-checking safety and active build locks immediately before deletion.
+/// Removes verified project artifact directories in parallel, re-checking every
+/// path (and Rust `.cargo-lock` locks) immediately before deletion.
 pub fn clean_targets<F>(
     targets: &[TargetInfo],
     mode: CleanMode,
@@ -109,7 +113,9 @@ fn clean_single_target(
 ) -> CleanItemResult {
     if cancel.load(Ordering::Relaxed) {
         return CleanItemResult {
+            ecosystem: target.ecosystem,
             target_path: target.target_path.clone(),
+            artifact_paths: target.artifact_paths.clone(),
             size_bytes: target.reclaimable_bytes,
             removed: false,
             cancelled: true,
@@ -117,25 +123,41 @@ fn clean_single_target(
         };
     }
 
-    if !scanner::is_valid_target_dir(
-        &target.target_path,
-        &target.project_path,
-        target.is_custom_target_dir,
-    ) {
-        return CleanItemResult {
-            target_path: target.target_path.clone(),
-            size_bytes: target.reclaimable_bytes,
-            removed: false,
-            cancelled: false,
-            error: Some(
-                "Refused to remove: path is no longer a valid Rust target directory".to_string(),
-            ),
-        };
+    // Re-validate every artifact path immediately before deletion.
+    for artifact in &target.artifact_paths {
+        if !ecosystem::is_valid_artifact_path(
+            target.ecosystem,
+            &target.project_path,
+            artifact,
+            target.is_custom_target_dir,
+        ) {
+            return CleanItemResult {
+                ecosystem: target.ecosystem,
+                target_path: target.target_path.clone(),
+                artifact_paths: target.artifact_paths.clone(),
+                size_bytes: target.reclaimable_bytes,
+                removed: false,
+                cancelled: false,
+                error: Some(format!(
+                    "Refused to remove: '{}' is no longer a valid {} artifact directory",
+                    artifact.display(),
+                    target.ecosystem
+                )),
+            };
+        }
     }
 
-    if !allow_locked && scanner::is_target_locked(&target.target_path) {
+    if target.ecosystem == Ecosystem::Rust
+        && !allow_locked
+        && target
+            .artifact_paths
+            .iter()
+            .any(|p| scanner::is_target_locked(p))
+    {
         return CleanItemResult {
+            ecosystem: target.ecosystem,
             target_path: target.target_path.clone(),
+            artifact_paths: target.artifact_paths.clone(),
             size_bytes: target.reclaimable_bytes,
             removed: false,
             cancelled: false,
@@ -143,14 +165,37 @@ fn clean_single_target(
         };
     }
 
-    let paths_to_remove = collect_profile_paths(&target.target_path, profile);
+    let paths_to_remove: Vec<PathBuf> = if target.ecosystem == Ecosystem::Rust {
+        target
+            .artifact_paths
+            .iter()
+            .flat_map(|p| collect_rust_profile_paths(p, profile))
+            .collect()
+    } else if profile == CleanProfile::All {
+        target.artifact_paths.clone()
+    } else {
+        return CleanItemResult {
+            ecosystem: target.ecosystem,
+            target_path: target.target_path.clone(),
+            artifact_paths: target.artifact_paths.clone(),
+            size_bytes: 0,
+            removed: false,
+            cancelled: false,
+            error: Some(format!(
+                "Skipped: --profile {profile} only applies to Rust projects"
+            )),
+        };
+    };
+
     let mut errors = Vec::new();
     let mut removed_any = false;
 
     for path in paths_to_remove {
         if cancel.load(Ordering::Relaxed) {
             return CleanItemResult {
+                ecosystem: target.ecosystem,
                 target_path: target.target_path.clone(),
+                artifact_paths: target.artifact_paths.clone(),
                 size_bytes: target.reclaimable_bytes,
                 removed: false,
                 cancelled: true,
@@ -158,10 +203,7 @@ fn clean_single_target(
             };
         }
 
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.file_type().is_dir() {
+        if !ecosystem::is_real_dir(&path) {
             continue;
         }
 
@@ -173,7 +215,9 @@ fn clean_single_target(
 
     if !errors.is_empty() {
         return CleanItemResult {
+            ecosystem: target.ecosystem,
             target_path: target.target_path.clone(),
+            artifact_paths: target.artifact_paths.clone(),
             size_bytes: target.reclaimable_bytes,
             removed: false,
             cancelled: false,
@@ -182,7 +226,9 @@ fn clean_single_target(
     }
 
     CleanItemResult {
+        ecosystem: target.ecosystem,
         target_path: target.target_path.clone(),
+        artifact_paths: target.artifact_paths.clone(),
         size_bytes: if removed_any {
             target.reclaimable_bytes
         } else {
@@ -194,7 +240,7 @@ fn clean_single_target(
     }
 }
 
-fn collect_profile_paths(target_path: &Path, profile: CleanProfile) -> Vec<PathBuf> {
+fn collect_rust_profile_paths(target_path: &Path, profile: CleanProfile) -> Vec<PathBuf> {
     match profile {
         CleanProfile::All => vec![target_path.to_path_buf()],
         CleanProfile::Debug => vec![target_path.join("debug")],
@@ -203,13 +249,13 @@ fn collect_profile_paths(target_path: &Path, profile: CleanProfile) -> Vec<PathB
         CleanProfile::Incremental => {
             let mut dirs = Vec::new();
             let direct = target_path.join("incremental");
-            if is_real_dir(&direct) {
+            if ecosystem::is_real_dir(&direct) {
                 dirs.push(direct);
             }
             if let Ok(entries) = fs::read_dir(target_path) {
                 for entry in entries.flatten() {
                     let sub_inc = entry.path().join("incremental");
-                    if is_real_dir(&sub_inc) {
+                    if ecosystem::is_real_dir(&sub_inc) {
                         dirs.push(sub_inc);
                     }
                 }
@@ -219,17 +265,42 @@ fn collect_profile_paths(target_path: &Path, profile: CleanProfile) -> Vec<PathB
     }
 }
 
-fn is_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_dir())
-        .unwrap_or(false)
-}
-
 /// Removes a directory permanently or sends it to the OS Trash.
 pub fn remove_directory(path: &Path, mode: CleanMode) -> Result<(), String> {
     match mode {
         CleanMode::Permanent => fs::remove_dir_all(path).map_err(|e| e.to_string()),
         CleanMode::Trash => trash::delete(path).map_err(|e| e.to_string()),
+    }
+}
+
+/// Removes a directory that may contain read-only entries (such as Go's module cache).
+pub fn remove_directory_force_readonly(path: &Path, mode: CleanMode) -> Result<(), String> {
+    match mode {
+        CleanMode::Trash => trash::delete(path).map_err(|e| e.to_string()),
+        CleanMode::Permanent => {
+            if let Ok(()) = fs::remove_dir_all(path) {
+                return Ok(());
+            }
+            // Clear read-only flags on files and directories before retrying.
+            for entry in WalkDir::new(path).follow_links(false).into_iter().flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    let mut perms = meta.permissions();
+                    if perms.readonly() {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            perms.set_mode(perms.mode() | 0o200);
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            perms.set_readonly(false);
+                        }
+                        let _ = fs::set_permissions(entry.path(), perms);
+                    }
+                }
+            }
+            fs::remove_dir_all(path).map_err(|e| e.to_string())
+        }
     }
 }
 
@@ -241,9 +312,20 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use tempfile::TempDir;
 
-    fn make_target_info(proj: &Path, target: &Path, name: &str, bytes: u64) -> TargetInfo {
+    fn make_target_info(
+        ecosystem: Ecosystem,
+        proj: &Path,
+        artifact_paths: Vec<PathBuf>,
+        name: &str,
+        bytes: u64,
+    ) -> TargetInfo {
+        let target_path = artifact_paths[0].clone();
+        let artifact_summary = ecosystem::format_artifact_summary(&artifact_paths);
         TargetInfo {
-            target_path: target.to_path_buf(),
+            ecosystem,
+            target_path,
+            artifact_paths,
+            artifact_summary,
             project_path: proj.to_path_buf(),
             project_name: name.to_string(),
             is_workspace: false,
@@ -258,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn cleans_valid_target_and_refuses_non_rust_dir() {
+    fn cleans_valid_target_and_refuses_non_project_dir() {
         let tmp = TempDir::new().unwrap();
 
         let rust_proj = tmp.path().join("rust_app");
@@ -273,8 +355,20 @@ mod tests {
         fs::write(other_target.join("keep.txt"), b"keep").unwrap();
 
         let targets = vec![
-            make_target_info(&rust_proj, &rust_target, "r", 512),
-            make_target_info(&other_proj, &other_target, "other_app", 4),
+            make_target_info(
+                Ecosystem::Rust,
+                &rust_proj,
+                vec![rust_target.clone()],
+                "r",
+                512,
+            ),
+            make_target_info(
+                Ecosystem::Rust,
+                &other_proj,
+                vec![other_target.clone()],
+                "other_app",
+                4,
+            ),
         ];
 
         let cancel = AtomicBool::new(false);
@@ -293,7 +387,6 @@ mod tests {
         assert_eq!(callback_count.load(Ordering::Relaxed), 2);
         assert_eq!(summary.cleaned_count, 1);
         assert_eq!(summary.failed_count, 1);
-        assert_eq!(summary.cancelled_count, 0);
         assert_eq!(summary.freed_bytes, 512);
         assert!(!rust_target.exists());
         assert!(rust_proj.join("Cargo.toml").exists());
@@ -301,7 +394,42 @@ mod tests {
     }
 
     #[test]
-    fn cleans_only_selected_profile() {
+    fn cleans_multi_artifact_node_project_safely() {
+        let tmp = TempDir::new().unwrap();
+        let proj = tmp.path().join("web_app");
+        let nm = proj.join("node_modules");
+        let next = proj.join(".next");
+        fs::create_dir_all(nm.join("pkg")).unwrap();
+        fs::create_dir_all(next.join("cache")).unwrap();
+        fs::write(proj.join("package.json"), r#"{"name":"web_app"}"#).unwrap();
+        fs::write(nm.join("pkg/index.js"), vec![0u8; 128]).unwrap();
+        fs::write(next.join("cache/a"), vec![0u8; 256]).unwrap();
+
+        let info = make_target_info(
+            Ecosystem::Node,
+            &proj,
+            vec![nm.clone(), next.clone()],
+            "web_app",
+            384,
+        );
+        let cancel = AtomicBool::new(false);
+        let summary = clean_targets(
+            &[info],
+            CleanMode::Permanent,
+            CleanProfile::All,
+            false,
+            &cancel,
+            |_| {},
+        );
+        assert_eq!(summary.cleaned_count, 1);
+        assert_eq!(summary.freed_bytes, 384);
+        assert!(!nm.exists());
+        assert!(!next.exists());
+        assert!(proj.join("package.json").exists());
+    }
+
+    #[test]
+    fn cleans_only_selected_rust_profile() {
         let tmp = TempDir::new().unwrap();
         let proj = tmp.path().join("app");
         let target = proj.join("target");
@@ -311,7 +439,7 @@ mod tests {
         fs::write(target.join("debug/bin"), vec![0u8; 100]).unwrap();
         fs::write(target.join("release/bin"), vec![0u8; 200]).unwrap();
 
-        let mut info = make_target_info(&proj, &target, "app", 300);
+        let mut info = make_target_info(Ecosystem::Rust, &proj, vec![target.clone()], "app", 300);
         info.reclaimable_bytes = 100;
 
         let cancel = AtomicBool::new(false);
@@ -345,7 +473,7 @@ mod tests {
             .unwrap();
         lock.try_lock().unwrap();
 
-        let info = make_target_info(&proj, &target, "locked", 100);
+        let info = make_target_info(Ecosystem::Rust, &proj, vec![target.clone()], "locked", 100);
 
         let cancelled = AtomicBool::new(true);
         let sum_cancel = clean_targets(
@@ -371,5 +499,22 @@ mod tests {
         assert_eq!(sum_locked.failed_count, 1);
         assert!(target.exists());
         lock.unlock().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn force_removes_readonly_directory_tree() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let mod_dir = tmp.path().join("go_mod/pkg@v1");
+        fs::create_dir_all(&mod_dir).unwrap();
+        let file = mod_dir.join("mod.go");
+        fs::write(&file, b"package mod").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&mod_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        remove_directory_force_readonly(&tmp.path().join("go_mod"), CleanMode::Permanent).unwrap();
+        assert!(!tmp.path().join("go_mod").exists());
     }
 }

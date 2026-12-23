@@ -5,21 +5,27 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use serde::Serialize;
 
-/// A fast, safe, interactive Rust build artifact and Cargo cache cleaner.
+use crate::ecosystem::Ecosystem;
+
+/// A fast, safe, interactive multi-language developer build artifact and cache cleaner.
 #[derive(Debug, Clone, Parser)]
-#[command(name = "rclean", version, about)]
+#[command(name = "xclean", version, about)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
 
-    /// Root directories (or direct `target` paths) to scan [default: user home directory `~` and current directory `.`].
+    /// Root directories (or direct artifact paths) to scan [default: user home `~` and `.`].
     pub paths: Vec<PathBuf>,
+
+    /// Restrict scanning to specific ecosystems (comma-separated or repeatable).
+    #[arg(short = 'l', long = "lang", value_enum, value_delimiter = ',')]
+    pub langs: Vec<Ecosystem>,
 
     /// Skip confirmation prompt and delete immediately.
     #[arg(short, long)]
     pub yes: bool,
 
-    /// Preview matching target directories without deleting anything.
+    /// Preview matching artifact directories without deleting anything.
     #[arg(short = 'n', long)]
     pub dry_run: bool,
 
@@ -35,7 +41,7 @@ pub struct Cli {
     #[arg(long)]
     pub trash: bool,
 
-    /// Clean only a specific artifact profile inside each `target` directory.
+    /// Clean only a specific artifact profile inside Rust `target` directories.
     #[arg(short = 'p', long, value_enum, default_value_t = CleanProfile::All)]
     pub profile: CleanProfile,
 
@@ -59,15 +65,15 @@ pub struct Cli {
     #[arg(short = 'e', long = "exclude")]
     pub excludes: Vec<String>,
 
-    /// Traverse hidden directories (still skips .git, .hg, .svn, node_modules).
+    /// Traverse hidden directories (still skips .git, .hg, .svn).
     #[arg(long)]
     pub include_hidden: bool,
 
-    /// Allow cleaning targets that appear locked by an active Cargo build.
+    /// Allow cleaning Rust targets that appear locked by an active Cargo build.
     #[arg(long)]
     pub include_locked: bool,
 
-    /// Sort order for discovered targets.
+    /// Sort order for discovered projects.
     #[arg(long, value_enum)]
     pub sort: Option<SortField>,
 
@@ -92,7 +98,7 @@ pub struct Cli {
     pub no_color: bool,
 
     /// Path to a custom TOML config file.
-    #[arg(long, env = "RCLEAN_CONFIG", global = true)]
+    #[arg(long, env = "XCLEAN_CONFIG", global = true)]
     pub config: Option<PathBuf>,
 
     /// Ignore user configuration files and run with built-in defaults.
@@ -102,10 +108,10 @@ pub struct Cli {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
-    /// Inspect and clean global Cargo cache (`$CARGO_HOME` / `~/.cargo`).
+    /// Inspect and clean global developer caches (Cargo, npm/pnpm/yarn, pip/uv, Gradle/Maven, Go, Xcode).
     Cache(CacheArgs),
 
-    /// Manage persistent `rclean` configuration (`config.toml`).
+    /// Manage persistent `xclean` configuration (`config.toml`).
     Config(ConfigArgs),
 
     /// Generate shell completion scripts.
@@ -117,6 +123,10 @@ pub enum Command {
 
 #[derive(Debug, Clone, Args)]
 pub struct CacheArgs {
+    /// Restrict operation to specific ecosystems (comma-separated or repeatable).
+    #[arg(short = 'l', long = "lang", value_enum, value_delimiter = ',')]
+    pub langs: Vec<Ecosystem>,
+
     /// Skip confirmation prompt and delete immediately.
     #[arg(short, long)]
     pub yes: bool,
@@ -241,45 +251,104 @@ impl fmt::Display for SortField {
     }
 }
 
+/// Supported global developer cache buckets across ecosystems.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ValueEnum, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CacheBucket {
-    RegistryCache,
-    RegistrySrc,
-    GitCheckouts,
-    GitDb,
+    #[value(alias = "registry-cache")]
+    CargoRegistryCache,
+    #[value(alias = "registry-src")]
+    CargoRegistrySrc,
+    #[value(alias = "git-checkouts")]
+    CargoGitCheckouts,
+    #[value(alias = "git-db")]
+    CargoGitDb,
+    NpmCache,
+    PnpmStore,
+    YarnCache,
+    PipCache,
+    UvCache,
+    GradleCache,
+    MavenRepo,
+    GoBuildCache,
+    GoModCache,
+    XcodeDerivedData,
 }
 
 impl CacheBucket {
-    pub const ALL: [Self; 4] = [
-        Self::RegistryCache,
-        Self::RegistrySrc,
-        Self::GitCheckouts,
-        Self::GitDb,
+    pub const ALL: [Self; 14] = [
+        Self::CargoRegistryCache,
+        Self::CargoRegistrySrc,
+        Self::CargoGitCheckouts,
+        Self::CargoGitDb,
+        Self::NpmCache,
+        Self::PnpmStore,
+        Self::YarnCache,
+        Self::PipCache,
+        Self::UvCache,
+        Self::GradleCache,
+        Self::MavenRepo,
+        Self::GoBuildCache,
+        Self::GoModCache,
+        Self::XcodeDerivedData,
     ];
 
-    pub fn rel_path(self) -> &'static str {
+    pub fn ecosystem(self) -> Ecosystem {
         match self {
-            Self::RegistryCache => "registry/cache",
-            Self::RegistrySrc => "registry/src",
-            Self::GitCheckouts => "git/checkouts",
-            Self::GitDb => "git/db",
+            Self::CargoRegistryCache
+            | Self::CargoRegistrySrc
+            | Self::CargoGitCheckouts
+            | Self::CargoGitDb => Ecosystem::Rust,
+            Self::NpmCache | Self::PnpmStore | Self::YarnCache => Ecosystem::Node,
+            Self::PipCache | Self::UvCache => Ecosystem::Python,
+            Self::GradleCache | Self::MavenRepo => Ecosystem::Java,
+            Self::GoBuildCache | Self::GoModCache => Ecosystem::Go,
+            Self::XcodeDerivedData => Ecosystem::Swift,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::CargoRegistryCache => "cargo/registry-cache",
+            Self::CargoRegistrySrc => "cargo/registry-src",
+            Self::CargoGitCheckouts => "cargo/git-checkouts",
+            Self::CargoGitDb => "cargo/git-db",
+            Self::NpmCache => "npm-cache",
+            Self::PnpmStore => "pnpm-store",
+            Self::YarnCache => "yarn-cache",
+            Self::PipCache => "pip-cache",
+            Self::UvCache => "uv-cache",
+            Self::GradleCache => "gradle-cache",
+            Self::MavenRepo => "maven-repo",
+            Self::GoBuildCache => "go-build-cache",
+            Self::GoModCache => "go-mod-cache",
+            Self::XcodeDerivedData => "xcode-derived-data",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::RegistryCache => "Registry archives (.crate)",
-            Self::RegistrySrc => "Unpacked crate sources",
-            Self::GitCheckouts => "Git dependency checkouts",
-            Self::GitDb => "Bare Git repositories",
+            Self::CargoRegistryCache => "Cargo registry archives (.crate)",
+            Self::CargoRegistrySrc => "Cargo unpacked crate sources",
+            Self::CargoGitCheckouts => "Cargo git dependency checkouts",
+            Self::CargoGitDb => "Cargo bare git repositories",
+            Self::NpmCache => "npm package cache",
+            Self::PnpmStore => "pnpm content-addressable store",
+            Self::YarnCache => "Yarn package cache",
+            Self::PipCache => "pip HTTP & wheel cache",
+            Self::UvCache => "uv package cache",
+            Self::GradleCache => "Gradle dependency & build cache",
+            Self::MavenRepo => "Maven local repository (.m2)",
+            Self::GoBuildCache => "Go build cache",
+            Self::GoModCache => "Go downloaded module cache",
+            Self::XcodeDerivedData => "Xcode DerivedData builds",
         }
     }
 }
 
 impl fmt::Display for CacheBucket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.rel_path())
+        f.write_str(self.id())
     }
 }
 

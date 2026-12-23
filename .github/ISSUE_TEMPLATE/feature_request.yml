@@ -1,5 +1,5 @@
 name: Feature Request
-description: Suggest an enhancement or new feature for rclean
+description: Suggest an enhancement or new feature for xclean
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
@@ -14,7 +14,7 @@ body:
     id: solution
     attributes:
       label: Proposed Solution
-      description: Describe how you would like rclean to solve it.
+      description: Describe how you would like xclean to solve it.
     validations:
       required: true
   - type: textarea

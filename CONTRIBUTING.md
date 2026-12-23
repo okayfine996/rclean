@@ -1,14 +1,14 @@
-# Contributing to rclean
+# Contributing to xclean
 
-Thank you for your interest in contributing to **rclean**! Bug reports, feature ideas, documentation improvements, and pull requests are all welcome.
+Thank you for your interest in contributing to **xclean**! Bug reports, feature ideas, documentation improvements, and pull requests are all welcome.
 
 ## Development Setup
 
 1. Install Rust **1.89+** via [rustup](https://rustup.rs/).
 2. Fork and clone the repository:
    ```bash
-   git clone https://github.com/okayfine996/rclean.git
-   cd rclean
+   git clone https://github.com/okayfine996/xclean.git
+   cd xclean
    ```
 3. Run the test suite to verify your environment:
    ```bash

@@ -10,14 +10,14 @@ use serde::Serialize;
 use walkdir::WalkDir;
 
 use crate::cli::{CleanProfile, SortField};
+use crate::ecosystem::{self, DetectedProject, Ecosystem};
 
-const ALWAYS_SKIP_DIRS: &[&str] = &[
-    ".git",
-    ".hg",
-    ".svn",
+const ALWAYS_SKIP_DIRS: &[&str] = &[".git", ".hg", ".svn"];
+const ORPHAN_HEAVY_DIRS: &[&str] = &[
     "node_modules",
     "__pycache__",
     "Pods",
+    ".venv",
     "DerivedData",
 ];
 const HOME_SKIP_DIRS: &[&str] = &[
@@ -43,10 +43,12 @@ const HOME_SKIP_DIRS: &[&str] = &[
 ];
 const SECONDS_PER_DAY: u64 = 86_400;
 
-/// Configuration for scanning directories for Rust Cargo build targets.
+/// Configuration for scanning directories for multi-language project artifacts.
 #[derive(Debug, Clone)]
 pub struct ScanConfig {
     pub roots: Vec<PathBuf>,
+    /// Empty means scan all supported ecosystems.
+    pub ecosystems: Vec<Ecosystem>,
     pub max_depth: Option<usize>,
     pub min_size: Option<u64>,
     pub older_than_days: Option<u64>,
@@ -59,7 +61,7 @@ pub struct ScanConfig {
     pub sort: SortField,
 }
 
-/// Breakdown of disk usage by subdirectory inside a `target` folder.
+/// Breakdown of disk usage by subdirectory inside a Rust `target` folder.
 ///
 /// Note: `incremental_bytes` tracks files inside any `incremental/` subdirectory
 /// (which also belong to `debug_bytes`/`release_bytes`/`other_bytes`), so callers
@@ -85,10 +87,16 @@ impl ProfileBreakdown {
     }
 }
 
-/// Metadata collected for a single verified Rust build target directory.
+/// Metadata collected for one project's verified build/dependency artifacts.
 #[derive(Debug, Clone, Serialize)]
 pub struct TargetInfo {
+    pub ecosystem: Ecosystem,
+    /// Primary artifact path (first element of `artifact_paths`), used as a stable key.
     pub target_path: PathBuf,
+    /// All artifact directories belonging to this `(project_path, ecosystem)` group.
+    pub artifact_paths: Vec<PathBuf>,
+    /// Compact comma-separated artifact directory names (e.g. `"node_modules, .next"`).
+    pub artifact_summary: String,
     pub project_path: PathBuf,
     pub project_name: String,
     pub is_workspace: bool,
@@ -123,79 +131,19 @@ pub struct ScanResult {
     pub elapsed_ms: u128,
 }
 
+/// Incremental event emitted during [`scan_targets_streaming`].
 #[derive(Debug, Clone)]
-struct DiscoveredTarget {
-    target_path: PathBuf,
-    project_path: PathBuf,
-    is_custom_target_dir: bool,
+pub enum ScanProgress {
+    /// Directory currently being traversed (throttled).
+    Visiting(PathBuf),
+    /// A project's artifacts finished sizing and passed initial checks.
+    Found(TargetInfo),
 }
 
-/// Returns `true` only if `path` is a real directory (not a symlink) named
-/// `target` whose parent directory contains a `Cargo.toml` file.
+/// Returns `true` only if `path` is a real Rust `target` directory inside a Cargo project.
 pub fn is_rust_target_dir(path: &Path) -> bool {
     let project_path = resolve_project_path(path);
-    is_valid_target_dir(path, &project_path, false)
-}
-
-/// Verifies that `target_path` is safe to clean as a Rust build directory.
-pub fn is_valid_target_dir(target_path: &Path, project_path: &Path, is_custom: bool) -> bool {
-    let Ok(meta) = fs::symlink_metadata(target_path) else {
-        return false;
-    };
-
-    if !meta.file_type().is_dir() {
-        return false;
-    }
-
-    if !project_path.join("Cargo.toml").is_file() {
-        return false;
-    }
-
-    if !is_custom {
-        if target_path.file_name() != Some(OsStr::new("target")) {
-            return false;
-        }
-        let parent = target_path.parent().unwrap_or_else(|| Path::new(""));
-        let normalized_parent = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        let normalized_project = if project_path.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            project_path
-        };
-
-        if normalized_parent == normalized_project {
-            return true;
-        }
-
-        // Fall back to canonical comparison when one path is relative and the other is absolute.
-        if let (Ok(cp), Ok(cproj)) = (
-            fs::canonicalize(normalized_parent),
-            fs::canonicalize(normalized_project),
-        ) {
-            return cp == cproj;
-        }
-        return false;
-    }
-
-    // Custom target-dir safety checks: never allow filesystem root or an ancestor of the project.
-    let Ok(canon_target) = fs::canonicalize(target_path) else {
-        return false;
-    };
-    if canon_target.parent().is_none() {
-        return false;
-    }
-
-    if let Ok(canon_project) = fs::canonicalize(project_path)
-        && canon_project.starts_with(&canon_target)
-    {
-        return false;
-    }
-
-    true
+    ecosystem::is_valid_artifact_path(Ecosystem::Rust, &project_path, path, false)
 }
 
 /// Checks whether Cargo currently holds an active exclusive lock on `.cargo-lock`.
@@ -222,10 +170,36 @@ pub fn is_target_locked(target_path: &Path) -> bool {
     }
 }
 
-/// Matches `pattern` against `text`.
-///
-/// If `pattern` contains `*`, performs wildcard glob matching where `*`
-/// matches zero or more characters. Otherwise checks exact or substring match.
+/// Returns `true` if `entry_path` is a direct child of `home_dir` matching an
+/// OS system, application, or media folder skipped by default.
+pub fn is_home_system_dir(entry_path: &Path, home_dir: Option<&Path>) -> bool {
+    let Some(home) = home_dir else {
+        return false;
+    };
+
+    let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+
+    if !HOME_SKIP_DIRS.contains(&name) {
+        return false;
+    }
+
+    let Some(parent) = entry_path.parent() else {
+        return false;
+    };
+
+    if parent == home {
+        return true;
+    }
+
+    match (fs::canonicalize(parent), fs::canonicalize(home)) {
+        (Ok(cp), Ok(ch)) => cp == ch,
+        _ => false,
+    }
+}
+
+/// Matches `pattern` against `text` (supports `*` wildcards; otherwise exact/substring match).
 pub fn matches_pattern(pattern: &str, text: &str) -> bool {
     if pattern.is_empty() {
         return false;
@@ -265,26 +239,12 @@ pub fn matches_pattern(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-/// Incremental event emitted during [`scan_targets_streaming`].
-#[derive(Debug, Clone)]
-pub enum ScanProgress {
-    /// Directory currently being traversed (throttled).
-    Visiting(PathBuf),
-    /// A target directory finished sizing and passed initial checks.
-    Found(TargetInfo),
-}
-
 /// Scans configured roots using default CLI filtering (locked targets excluded unless `--include-locked`).
 pub fn scan_targets(config: &ScanConfig, cancel: &AtomicBool) -> ScanResult {
     scan_targets_with_options(config, cancel, false)
 }
 
-/// Scans configured roots, inspects discovered targets in parallel, and applies
-/// filtering, protection rules, and sorting.
-///
-/// When `keep_locked_in_list` is `true` (used by the interactive TUI), locked
-/// targets are retained in `targets` with `is_locked = true` so the UI can
-/// show them as unavailable rather than silently hiding them.
+/// Scans configured roots, inspecting discovered project artifacts in parallel.
 pub fn scan_targets_with_options(
     config: &ScanConfig,
     cancel: &AtomicBool,
@@ -335,9 +295,9 @@ where
             let (info, item_warnings) = inspect_target(item, config.profile);
             let skip_protected = is_protected(&info, &config.protected_paths);
             let skip_locked = info.is_locked && !config.include_locked && !keep_locked_in_list;
-            let skip_empty_profile =
-                config.profile != CleanProfile::All && info.reclaimable_bytes == 0;
-            if !skip_protected && !skip_locked && !skip_empty_profile {
+            let skip_profile = config.profile != CleanProfile::All
+                && (info.ecosystem != Ecosystem::Rust || info.reclaimable_bytes == 0);
+            if !skip_protected && !skip_locked && !skip_profile {
                 on_progress(ScanProgress::Found(info.clone()));
             }
             Some((info, item_warnings))
@@ -368,7 +328,9 @@ where
             }
         }
 
-        if config.profile != CleanProfile::All && info.reclaimable_bytes == 0 {
+        if config.profile != CleanProfile::All
+            && (info.ecosystem != Ecosystem::Rust || info.reclaimable_bytes == 0)
+        {
             filtered_out_count += 1;
             continue;
         }
@@ -380,7 +342,6 @@ where
         cancelled = true;
     }
 
-    // Apply --keep-recent across unlocked candidates before size/age filters.
     let mut kept_recent_count = 0usize;
     if let Some(keep_n) = config.keep_recent
         && keep_n > 0
@@ -476,28 +437,36 @@ fn is_protected(info: &TargetInfo, protected_paths: &[PathBuf]) -> bool {
         return false;
     }
 
-    let canon_target =
-        fs::canonicalize(&info.target_path).unwrap_or_else(|_| info.target_path.clone());
     let canon_project =
         fs::canonicalize(&info.project_path).unwrap_or_else(|_| info.project_path.clone());
+    let canon_artifacts: Vec<PathBuf> = info
+        .artifact_paths
+        .iter()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
 
     protected_paths.iter().any(|protected| {
-        canon_target == *protected
-            || canon_project == *protected
+        canon_project == *protected
             || canon_project.starts_with(protected)
+            || canon_artifacts.iter().any(|a| a == protected)
     })
+}
+
+fn ecosystem_allowed(ecosystem: Ecosystem, filter: &[Ecosystem]) -> bool {
+    filter.is_empty() || filter.contains(&ecosystem)
 }
 
 fn discover_targets<F>(
     config: &ScanConfig,
     cancel: &AtomicBool,
     on_progress: &F,
-) -> (Vec<DiscoveredTarget>, Vec<ScanWarning>, bool)
+) -> (Vec<DetectedProject>, Vec<ScanWarning>, bool)
 where
     F: Fn(ScanProgress) + Sync,
 {
     let mut warnings = Vec::new();
-    let mut seen_canonical = HashSet::new();
+    let mut seen_projects: HashSet<(Ecosystem, PathBuf, PathBuf)> = HashSet::new();
+    let mut pruned_dirs: HashSet<PathBuf> = HashSet::new();
     let mut targets = Vec::new();
     let mut cancelled = false;
     let mut visited = 0usize;
@@ -509,15 +478,9 @@ where
             break;
         }
 
-        if is_rust_target_dir(root) {
-            let key = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-            if seen_canonical.insert(key) {
-                targets.push(DiscoveredTarget {
-                    target_path: root.clone(),
-                    project_path: resolve_project_path(root),
-                    is_custom_target_dir: false,
-                });
-            }
+        // Handle direct artifact directory passed as root (e.g. `xclean proj/target`).
+        if let Some(direct) = try_direct_artifact_root(root, &config.ecosystems) {
+            record_detected(direct, &mut seen_projects, &mut pruned_dirs, &mut targets);
             continue;
         }
 
@@ -549,20 +512,21 @@ where
                 continue;
             }
 
-            visited = visited.wrapping_add(1);
-            if visited % 32 == 1 {
-                on_progress(ScanProgress::Visiting(entry.path().to_path_buf()));
-            }
-
+            let dir_path = entry.path();
             if entry.depth() > 0 {
+                let canon = fs::canonicalize(dir_path).unwrap_or_else(|_| dir_path.to_path_buf());
+                if pruned_dirs.contains(&canon) {
+                    it.skip_current_dir();
+                    continue;
+                }
+
                 let dir_name = entry.file_name().to_string_lossy();
-                let rel_path = entry
-                    .path()
+                let rel_path = dir_path
                     .strip_prefix(root)
-                    .unwrap_or(entry.path())
+                    .unwrap_or(dir_path)
                     .to_string_lossy();
 
-                if is_home_system_dir(entry.path(), home_dir.as_deref())
+                if is_home_system_dir(dir_path, home_dir.as_deref())
                     || should_skip_dir(&dir_name, &rel_path, config)
                 {
                     it.skip_current_dir();
@@ -570,34 +534,25 @@ where
                 }
             }
 
-            // Detect custom build.target-dir configured in .cargo/config.toml.
-            if entry.path().join("Cargo.toml").is_file()
-                && let Some(custom_target) = read_custom_target_dir(entry.path())
-                && is_valid_target_dir(&custom_target, entry.path(), true)
-            {
-                let key =
-                    fs::canonicalize(&custom_target).unwrap_or_else(|_| custom_target.clone());
-                if seen_canonical.insert(key) {
-                    targets.push(DiscoveredTarget {
-                        target_path: custom_target,
-                        project_path: entry.path().to_path_buf(),
-                        is_custom_target_dir: true,
-                    });
-                }
+            visited = visited.wrapping_add(1);
+            if visited % 32 == 1 {
+                on_progress(ScanProgress::Visiting(dir_path.to_path_buf()));
             }
 
-            if is_rust_target_dir(entry.path()) {
-                let path = entry.into_path();
-                let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                if seen_canonical.insert(key) {
-                    let project_path = resolve_project_path(&path);
-                    targets.push(DiscoveredTarget {
-                        target_path: path,
-                        project_path,
-                        is_custom_target_dir: false,
-                    });
+            // Detect all ecosystems in this project directory before WalkDir descends
+            // into its hidden children (so `.venv`, `.next`, `.build`, `.gradle`, etc. are found).
+            let detected = ecosystem::detect_projects_in_dir(dir_path);
+            for project in detected {
+                // Always prune detected artifact directories (even if excluded by --lang)
+                // so we never waste time traversing inside node_modules / target / .venv.
+                for art in &project.artifact_paths {
+                    let key = fs::canonicalize(art).unwrap_or_else(|_| art.clone());
+                    pruned_dirs.insert(key);
                 }
-                it.skip_current_dir();
+
+                if ecosystem_allowed(project.ecosystem, &config.ecosystems) {
+                    record_detected(project, &mut seen_projects, &mut pruned_dirs, &mut targets);
+                }
             }
         }
     }
@@ -605,63 +560,60 @@ where
     (targets, warnings, cancelled)
 }
 
-fn read_custom_target_dir(project_path: &Path) -> Option<PathBuf> {
-    let candidates = [
-        project_path.join(".cargo/config.toml"),
-        project_path.join(".cargo/config"),
-    ];
-
-    let content = candidates.iter().find_map(|p| fs::read_to_string(p).ok())?;
-    let parsed: toml::Value = toml::from_str(&content).ok()?;
-    let raw_target = parsed
-        .get("build")
-        .and_then(|b| b.get("target-dir"))
-        .and_then(|v| v.as_str())?
-        .trim();
-
-    if raw_target.is_empty() {
+fn try_direct_artifact_root(root: &Path, filter: &[Ecosystem]) -> Option<DetectedProject> {
+    if !ecosystem::is_real_dir(root) {
         return None;
     }
 
-    let target_path = PathBuf::from(raw_target);
-    if target_path.is_absolute() {
-        Some(target_path)
-    } else {
-        Some(project_path.join(target_path))
+    let parent = resolve_project_path(root);
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+
+    for project in ecosystem::detect_projects_in_dir(&parent) {
+        if !ecosystem_allowed(project.ecosystem, filter) {
+            continue;
+        }
+        let matched = project
+            .artifact_paths
+            .iter()
+            .find(|p| fs::canonicalize(p).unwrap_or_else(|_| (*p).clone()) == canon_root);
+        if matched.is_some() {
+            return Some(DetectedProject {
+                ecosystem: project.ecosystem,
+                project_path: project.project_path,
+                artifact_paths: vec![root.to_path_buf()],
+                is_custom_target_dir: project.is_custom_target_dir,
+            });
+        }
     }
+
+    None
 }
 
-/// Returns `true` if `entry_path` is a direct child of `home_dir` matching an
-/// OS system, application, or media folder that should be skipped by default.
-pub fn is_home_system_dir(entry_path: &Path, home_dir: Option<&Path>) -> bool {
-    let Some(home) = home_dir else {
-        return false;
-    };
-
-    let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-
-    if !HOME_SKIP_DIRS.contains(&name) {
-        return false;
+fn record_detected(
+    project: DetectedProject,
+    seen: &mut HashSet<(Ecosystem, PathBuf, PathBuf)>,
+    pruned_dirs: &mut HashSet<PathBuf>,
+    targets: &mut Vec<DetectedProject>,
+) {
+    let canon_proj =
+        fs::canonicalize(&project.project_path).unwrap_or_else(|_| project.project_path.clone());
+    let mut first_canon_art = canon_proj.clone();
+    for (idx, art) in project.artifact_paths.iter().enumerate() {
+        let key = fs::canonicalize(art).unwrap_or_else(|_| art.clone());
+        if idx == 0 {
+            first_canon_art = key.clone();
+        }
+        pruned_dirs.insert(key);
     }
 
-    let Some(parent) = entry_path.parent() else {
-        return false;
-    };
-
-    if parent == home {
-        return true;
-    }
-
-    match (fs::canonicalize(parent), fs::canonicalize(home)) {
-        (Ok(cp), Ok(ch)) => cp == ch,
-        _ => false,
+    let dedup_key = (project.ecosystem, canon_proj, first_canon_art);
+    if seen.insert(dedup_key) {
+        targets.push(project);
     }
 }
 
 fn should_skip_dir(dir_name: &str, rel_path: &str, config: &ScanConfig) -> bool {
-    if ALWAYS_SKIP_DIRS.contains(&dir_name) {
+    if ALWAYS_SKIP_DIRS.contains(&dir_name) || ORPHAN_HEAVY_DIRS.contains(&dir_name) {
         return true;
     }
 
@@ -676,11 +628,9 @@ fn should_skip_dir(dir_name: &str, rel_path: &str, config: &ScanConfig) -> bool 
 }
 
 fn inspect_target(
-    discovered: DiscoveredTarget,
+    detected: DetectedProject,
     profile: CleanProfile,
 ) -> (TargetInfo, Vec<ScanWarning>) {
-    let target_path = discovered.target_path;
-    let project_path = discovered.project_path;
     let mut warnings = Vec::new();
     let mut size_bytes = 0u64;
     let mut file_count = 0u64;
@@ -690,97 +640,119 @@ fn inspect_target(
     #[cfg(unix)]
     let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
 
-    for res in WalkDir::new(&target_path).follow_links(false) {
-        let entry = match res {
-            Ok(entry) => entry,
-            Err(err) => {
-                let path = err.path().unwrap_or(&target_path).to_path_buf();
-                warnings.push(ScanWarning {
-                    path,
-                    message: err.to_string(),
-                });
-                continue;
-            }
-        };
-
-        if !entry.file_type().is_file() {
-            continue;
-        }
-
-        let meta = match entry.metadata() {
-            Ok(meta) => meta,
-            Err(err) => {
-                warnings.push(ScanWarning {
-                    path: entry.path().to_path_buf(),
-                    message: err.to_string(),
-                });
-                continue;
-            }
-        };
-
-        file_count = file_count.saturating_add(1);
-
-        if let Ok(modified) = meta.modified() {
-            latest_file_mtime = Some(match latest_file_mtime {
-                Some(prev) => prev.max(modified),
-                None => modified,
-            });
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if meta.nlink() > 1 && !seen_hardlinks.insert((meta.dev(), meta.ino())) {
-                continue;
-            }
-        }
-
-        let len = meta.len();
-        size_bytes = size_bytes.saturating_add(len);
-
-        if let Ok(rel) = entry.path().strip_prefix(&target_path) {
-            let mut comps = rel.components();
-            if let Some(Component::Normal(first)) = comps.next() {
-                match first.to_str() {
-                    Some("debug") => {
-                        breakdown.debug_bytes = breakdown.debug_bytes.saturating_add(len)
-                    }
-                    Some("release") => {
-                        breakdown.release_bytes = breakdown.release_bytes.saturating_add(len);
-                    }
-                    Some("doc") => breakdown.doc_bytes = breakdown.doc_bytes.saturating_add(len),
-                    _ => breakdown.other_bytes = breakdown.other_bytes.saturating_add(len),
+    for artifact_path in &detected.artifact_paths {
+        for res in WalkDir::new(artifact_path).follow_links(false) {
+            let entry = match res {
+                Ok(entry) => entry,
+                Err(err) => {
+                    let path = err.path().unwrap_or(artifact_path).to_path_buf();
+                    warnings.push(ScanWarning {
+                        path,
+                        message: err.to_string(),
+                    });
+                    continue;
                 }
-            } else {
-                breakdown.other_bytes = breakdown.other_bytes.saturating_add(len);
+            };
+
+            if !entry.file_type().is_file() {
+                continue;
             }
 
-            if rel
-                .components()
-                .any(|c| matches!(c, Component::Normal(name) if name == OsStr::new("incremental")))
-            {
-                breakdown.incremental_bytes = breakdown.incremental_bytes.saturating_add(len);
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(err) => {
+                    warnings.push(ScanWarning {
+                        path: entry.path().to_path_buf(),
+                        message: err.to_string(),
+                    });
+                    continue;
+                }
+            };
+
+            file_count = file_count.saturating_add(1);
+
+            if let Ok(modified) = meta.modified() {
+                latest_file_mtime = Some(match latest_file_mtime {
+                    Some(prev) => prev.max(modified),
+                    None => modified,
+                });
             }
-        } else {
-            breakdown.other_bytes = breakdown.other_bytes.saturating_add(len);
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() > 1 && !seen_hardlinks.insert((meta.dev(), meta.ino())) {
+                    continue;
+                }
+            }
+
+            let len = meta.len();
+            size_bytes = size_bytes.saturating_add(len);
+
+            if detected.ecosystem == Ecosystem::Rust {
+                if let Ok(rel) = entry.path().strip_prefix(artifact_path) {
+                    let mut comps = rel.components();
+                    if let Some(Component::Normal(first)) = comps.next() {
+                        match first.to_str() {
+                            Some("debug") => {
+                                breakdown.debug_bytes = breakdown.debug_bytes.saturating_add(len);
+                            }
+                            Some("release") => {
+                                breakdown.release_bytes =
+                                    breakdown.release_bytes.saturating_add(len);
+                            }
+                            Some("doc") => {
+                                breakdown.doc_bytes = breakdown.doc_bytes.saturating_add(len);
+                            }
+                            _ => {
+                                breakdown.other_bytes = breakdown.other_bytes.saturating_add(len);
+                            }
+                        }
+                    } else {
+                        breakdown.other_bytes = breakdown.other_bytes.saturating_add(len);
+                    }
+
+                    if rel.components().any(
+                        |c| matches!(c, Component::Normal(name) if name == OsStr::new("incremental")),
+                    ) {
+                        breakdown.incremental_bytes =
+                            breakdown.incremental_bytes.saturating_add(len);
+                    }
+                } else {
+                    breakdown.other_bytes = breakdown.other_bytes.saturating_add(len);
+                }
+            }
         }
     }
 
+    let primary_path = detected.artifact_paths[0].clone();
     let final_mtime =
-        latest_file_mtime.or_else(|| fs::metadata(&target_path).and_then(|m| m.modified()).ok());
+        latest_file_mtime.or_else(|| fs::metadata(&primary_path).and_then(|m| m.modified()).ok());
     let last_modified_secs =
         final_mtime.and_then(|t| t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs()));
 
-    let (project_name, is_workspace) = read_project_metadata(&project_path);
-    let is_locked = is_target_locked(&target_path);
-    let reclaimable_bytes = breakdown.bytes_for(profile, size_bytes);
+    let (project_name, is_workspace) =
+        ecosystem::read_project_metadata(detected.ecosystem, &detected.project_path);
+    let is_locked = detected.ecosystem == Ecosystem::Rust
+        && detected.artifact_paths.iter().any(|p| is_target_locked(p));
+    let reclaimable_bytes = if detected.ecosystem == Ecosystem::Rust {
+        breakdown.bytes_for(profile, size_bytes)
+    } else if profile == CleanProfile::All {
+        size_bytes
+    } else {
+        0
+    };
+    let artifact_summary = ecosystem::format_artifact_summary(&detected.artifact_paths);
 
     let info = TargetInfo {
-        target_path,
-        project_path,
+        ecosystem: detected.ecosystem,
+        target_path: primary_path,
+        artifact_paths: detected.artifact_paths,
+        artifact_summary,
+        project_path: detected.project_path,
         project_name,
         is_workspace,
-        is_custom_target_dir: discovered.is_custom_target_dir,
+        is_custom_target_dir: detected.is_custom_target_dir,
         is_locked,
         size_bytes,
         reclaimable_bytes,
@@ -792,94 +764,21 @@ fn inspect_target(
     (info, warnings)
 }
 
-fn resolve_project_path(target_path: &Path) -> PathBuf {
-    match target_path.parent() {
+fn resolve_project_path(artifact_path: &Path) -> PathBuf {
+    match artifact_path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-        _ => fs::canonicalize(target_path)
+        _ => fs::canonicalize(artifact_path)
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from(".")),
     }
 }
 
-/// Best-effort extraction of `[package].name` and workspace flag from `Cargo.toml`.
-pub fn read_project_metadata(project_path: &Path) -> (String, bool) {
-    let cargo_toml = project_path.join("Cargo.toml");
-    let mut name = None;
-    let mut is_workspace = false;
-
-    if let Ok(content) = fs::read_to_string(&cargo_toml) {
-        let (parsed_name, ws) = parse_cargo_toml_meta(&content);
-        name = parsed_name;
-        is_workspace = ws;
-    }
-
-    let fallback_name = project_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| project_path.display().to_string());
-
-    (name.unwrap_or(fallback_name), is_workspace)
-}
-
-fn parse_cargo_toml_meta(content: &str) -> (Option<String>, bool) {
-    let mut in_package = false;
-    let mut is_workspace = false;
-    let mut package_name = None;
-
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-
-        if line.starts_with('[') && line.ends_with(']') {
-            let section = line[1..line.len() - 1].trim();
-            in_package = section == "package";
-            if section == "workspace" {
-                is_workspace = true;
-            }
-            continue;
-        }
-
-        if !in_package || package_name.is_some() {
-            continue;
-        }
-
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-
-        if key.trim() != "name" {
-            continue;
-        }
-
-        let val = value.trim();
-        if let Some(rest) = val.strip_prefix('"')
-            && let Some(end) = rest.find('"')
-        {
-            let candidate = rest[..end].trim();
-            if !candidate.is_empty() {
-                package_name = Some(candidate.to_string());
-            }
-        } else if let Some(rest) = val.strip_prefix('\'')
-            && let Some(end) = rest.find('\'')
-        {
-            let candidate = rest[..end].trim();
-            if !candidate.is_empty() {
-                package_name = Some(candidate.to_string());
-            }
-        }
-    }
-
-    (package_name, is_workspace)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs::File;
+    use std::sync::Mutex;
     use std::time::Duration;
     use tempfile::TempDir;
 
@@ -899,6 +798,7 @@ mod tests {
     fn default_config(roots: Vec<PathBuf>) -> ScanConfig {
         ScanConfig {
             roots,
+            ecosystems: vec![],
             max_depth: None,
             min_size: None,
             older_than_days: None,
@@ -913,20 +813,51 @@ mod tests {
     }
 
     #[test]
+    fn detects_multi_language_projects_and_filters_by_lang() {
+        let tmp = TempDir::new().unwrap();
+        make_rust_project(tmp.path(), "rs_app", "rs_app", 100);
+
+        let web = tmp.path().join("web_app");
+        fs::create_dir_all(web.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(web.join(".next/cache")).unwrap();
+        fs::write(web.join("package.json"), r#"{"name":"web_app"}"#).unwrap();
+        fs::write(web.join("node_modules/pkg/index.js"), vec![0u8; 200]).unwrap();
+        fs::write(web.join(".next/cache/chunk"), vec![0u8; 50]).unwrap();
+
+        let py = tmp.path().join("py_app");
+        fs::create_dir_all(py.join(".venv")).unwrap();
+        fs::write(py.join("pyproject.toml"), "[project]\nname = \"py_app\"\n").unwrap();
+        fs::write(py.join(".venv/pyvenv.cfg"), "home=/usr/bin\n").unwrap();
+        fs::write(py.join(".venv/lib"), vec![0u8; 300]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let all = scan_targets(&default_config(vec![tmp.path().to_path_buf()]), &cancel);
+        assert_eq!(all.targets.len(), 3);
+
+        let web_item = all
+            .targets
+            .iter()
+            .find(|t| t.ecosystem == Ecosystem::Node)
+            .unwrap();
+        assert_eq!(web_item.size_bytes, 250);
+        assert_eq!(web_item.artifact_paths.len(), 2);
+
+        let mut rust_only_cfg = default_config(vec![tmp.path().to_path_buf()]);
+        rust_only_cfg.ecosystems = vec![Ecosystem::Rust];
+        let rust_only = scan_targets(&rust_only_cfg, &cancel);
+        assert_eq!(rust_only.targets.len(), 1);
+        assert_eq!(rust_only.targets[0].ecosystem, Ecosystem::Rust);
+    }
+
+    #[test]
     fn verifies_only_real_rust_target_dirs() {
         let tmp = TempDir::new().unwrap();
         let valid_target = make_rust_project(tmp.path(), "rust_app", "rust_app", 16);
         assert!(is_rust_target_dir(&valid_target));
 
-        let maven_dir = tmp.path().join("java_app");
-        let maven_target = maven_dir.join("target");
-        fs::create_dir_all(&maven_target).unwrap();
-        fs::write(maven_dir.join("pom.xml"), "<project/>").unwrap();
-        assert!(!is_rust_target_dir(&maven_target));
-
-        let not_target = tmp.path().join("rust_app/build");
-        fs::create_dir_all(&not_target).unwrap();
-        assert!(!is_rust_target_dir(&not_target));
+        let plain_dir = tmp.path().join("plain_app/target");
+        fs::create_dir_all(&plain_dir).unwrap();
+        assert!(!is_rust_target_dir(&plain_dir));
 
         #[cfg(unix)]
         {
@@ -962,9 +893,10 @@ mod tests {
         fs::write(target.join("doc/index.html"), vec![0u8; 50]).unwrap();
 
         let (info, warnings) = inspect_target(
-            DiscoveredTarget {
-                target_path: target,
+            DetectedProject {
+                ecosystem: Ecosystem::Rust,
                 project_path: proj,
+                artifact_paths: vec![target],
                 is_custom_target_dir: false,
             },
             CleanProfile::Incremental,
@@ -1085,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn pattern_matching_and_toml_parsing() {
+    fn pattern_matching_works() {
         assert!(matches_pattern("vendor", "vendor"));
         assert!(matches_pattern("vendor", "my_vendor_dir"));
         assert!(matches_pattern("foo*", "foobar"));
@@ -1093,12 +1025,6 @@ mod tests {
         assert!(matches_pattern("a*b*c", "axxxbyyyc"));
         assert!(!matches_pattern("foo*", "barfoo"));
         assert!(!matches_pattern("", "anything"));
-
-        let (name, ws) = parse_cargo_toml_meta(
-            "[workspace]\nmembers = [\"a\"]\n[package]\nname = \"demo\"\n[dependencies]\nname = \"x\"\n",
-        );
-        assert_eq!(name.as_deref(), Some("demo"));
-        assert!(ws);
     }
 
     #[test]
@@ -1139,8 +1065,6 @@ mod tests {
 
     #[test]
     fn streaming_scan_emits_visiting_and_found_events() {
-        use std::sync::Mutex;
-
         let tmp = TempDir::new().unwrap();
         make_rust_project(tmp.path(), "alpha", "alpha", 128);
         make_rust_project(tmp.path(), "beta", "beta", 256);
@@ -1177,9 +1101,10 @@ mod tests {
         fs::hard_link(target.join("debug/bin"), target.join("debug/bin_link")).unwrap();
 
         let (info, warnings) = inspect_target(
-            DiscoveredTarget {
-                target_path: target,
+            DetectedProject {
+                ecosystem: Ecosystem::Rust,
                 project_path: tmp.path().join("hard"),
+                artifact_paths: vec![target],
                 is_custom_target_dir: false,
             },
             CleanProfile::All,

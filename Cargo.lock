@@ -779,26 +779,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rclean"
-version = "0.1.2"
-dependencies = [
- "clap",
- "clap_complete",
- "crossterm",
- "ctrlc",
- "dirs",
- "indicatif",
- "ratatui",
- "rayon",
- "serde",
- "serde_json",
- "tempfile",
- "toml",
- "trash",
- "walkdir",
-]
-
-[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1472,6 +1452,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "xclean"
+version = "0.2.0"
+dependencies = [
+ "clap",
+ "clap_complete",
+ "crossterm",
+ "ctrlc",
+ "dirs",
+ "indicatif",
+ "ratatui",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "trash",
+ "walkdir",
 ]
 
 [[package]]

@@ -5,6 +5,7 @@ use serde::Serialize;
 use crate::cache::{CacheBucketInfo, CacheCleanItemResult};
 use crate::cleaner::{CleanItemResult, CleanMode};
 use crate::cli::CleanProfile;
+use crate::ecosystem::Ecosystem;
 use crate::scanner::{ScanWarning, TargetInfo};
 
 const ONE_MIB_200: u64 = 200 * 1024 * 1024;
@@ -58,9 +59,25 @@ impl Style {
             self.cyan(text)
         }
     }
+
+    pub fn ecosystem_color(&self, eco: Ecosystem, text: &str) -> String {
+        let code = match eco {
+            Ecosystem::Rust => "31",
+            Ecosystem::Node => "32",
+            Ecosystem::Python => "33",
+            Ecosystem::Java => "35",
+            Ecosystem::Swift => "36",
+            Ecosystem::Go => "36",
+            Ecosystem::Cpp => "34",
+            Ecosystem::Zig => "33",
+            Ecosystem::Flutter => "34",
+            Ecosystem::Dotnet => "35",
+        };
+        self.wrap(code, text)
+    }
 }
 
-/// Machine-readable report emitted by `rclean --json`.
+/// Machine-readable report emitted by `xclean --json`.
 #[derive(Debug, Serialize)]
 pub struct JsonReport {
     pub mode: &'static str,
@@ -85,7 +102,7 @@ pub struct JsonReport {
     pub warnings: Vec<ScanWarning>,
 }
 
-/// Machine-readable report emitted by `rclean cache --json`.
+/// Machine-readable report emitted by `xclean cache --json`.
 #[derive(Debug, Serialize)]
 pub struct CacheJsonReport {
     pub mode: &'static str,
@@ -167,7 +184,7 @@ pub fn size_bar(value: u64, max_value: u64, width: usize) -> String {
 }
 
 /// Formats `path` relative to `cwd` if inside it, otherwise relative to `home`
-/// with a leading `~/`, falling back to the full display path.
+/// with a leading `~`, falling back to the full display path.
 pub fn display_compact_path(path: &Path, cwd: Option<&Path>, home: Option<&Path>) -> String {
     if let Some(base) = cwd
         && let Ok(rel) = path.strip_prefix(base)
@@ -186,7 +203,7 @@ pub fn display_compact_path(path: &Path, cwd: Option<&Path>, home: Option<&Path>
     path.display().to_string()
 }
 
-/// Renders an upgraded summary table with usage bars and project badges.
+/// Renders an upgraded summary table with usage bars, ecosystem badges, and artifact paths.
 pub fn render_target_table(
     targets: &[TargetInfo],
     cwd: Option<&Path>,
@@ -201,11 +218,12 @@ pub fn render_target_table(
         .max()
         .unwrap_or(0);
 
-    let rows: Vec<(u64, String, String, String, String, String, String)> = targets
+    let rows: Vec<_> = targets
         .iter()
         .map(|t| {
             let size = format_bytes(t.reclaimable_bytes);
             let bar = size_bar(t.reclaimable_bytes, max_bytes, BAR_W);
+            let lang = t.ecosystem.short_label().to_string();
             let files = t.file_count.to_string();
             let modified = format_age(t.last_modified_secs, now_secs);
 
@@ -225,12 +243,22 @@ pub fn render_target_table(
                 format!("{} [{}]", t.project_name, tags.join(","))
             };
 
-            let display_path = display_compact_path(&t.target_path, cwd, home);
+            let display_path = if t.artifact_paths.len() == 1 {
+                display_compact_path(&t.target_path, cwd, home)
+            } else {
+                format!(
+                    "{} ({})",
+                    display_compact_path(&t.project_path, cwd, home),
+                    t.artifact_summary
+                )
+            };
 
             (
                 t.reclaimable_bytes,
+                t.ecosystem,
                 size,
                 bar,
+                lang,
                 files,
                 modified,
                 project,
@@ -241,63 +269,70 @@ pub fn render_target_table(
 
     let size_w = rows
         .iter()
-        .map(|r| r.1.len())
+        .map(|r| r.2.len())
         .max()
         .unwrap_or(0)
         .max("SIZE".len());
+    let lang_w = rows
+        .iter()
+        .map(|r| r.4.len())
+        .max()
+        .unwrap_or(0)
+        .max("LANG".len());
     let files_w = rows
         .iter()
-        .map(|r| r.3.len())
+        .map(|r| r.5.len())
         .max()
         .unwrap_or(0)
         .max("FILES".len());
     let mod_w = rows
         .iter()
-        .map(|r| r.4.len())
+        .map(|r| r.6.len())
         .max()
         .unwrap_or(0)
         .max("MODIFIED".len());
     let proj_w = rows
         .iter()
-        .map(|r| r.5.len())
+        .map(|r| r.7.len())
         .max()
         .unwrap_or(0)
         .max("PROJECT".len())
-        .min(30);
+        .min(28);
 
     let mut out = String::new();
     let header = format!(
-        "{:>size_w$}  {:<BAR_W$}  {:>files_w$}  {:>mod_w$}  {:<proj_w$}  {}",
-        "SIZE", "USAGE", "FILES", "MODIFIED", "PROJECT", "TARGET"
+        "{:>size_w$}  {:<BAR_W$}  {:<lang_w$}  {:>files_w$}  {:>mod_w$}  {:<proj_w$}  {}",
+        "SIZE", "USAGE", "LANG", "FILES", "MODIFIED", "PROJECT", "TARGET"
     );
     out.push_str(&style.bold(&header));
     out.push('\n');
 
-    let sep_len = size_w + BAR_W + files_w + mod_w + proj_w + 10 + "TARGET".len();
+    let sep_len = size_w + BAR_W + lang_w + files_w + mod_w + proj_w + 12 + "TARGET".len();
     out.push_str(&style.dim(&"─".repeat(sep_len)));
     out.push('\n');
 
-    for (bytes, size, bar, files, modified, project, target) in rows {
+    for (bytes, eco, size, bar, lang, files, modified, project, target) in rows {
         let size_col = style.size_color(bytes, &format!("{size:>size_w$}"));
         let bar_col = style.size_color(bytes, &bar);
+        let lang_col = style.ecosystem_color(eco, &format!("{lang:<lang_w$}"));
         let files_col = format!("{files:>files_w$}");
         let mod_col = style.dim(&format!("{modified:>mod_w$}"));
         let proj_text = truncate_display(&project, proj_w);
         let proj_col = format!("{proj_text:<proj_w$}");
         out.push_str(&format!(
-            "{size_col}  {bar_col}  {files_col}  {mod_col}  {proj_col}  {target}\n"
+            "{size_col}  {bar_col}  {lang_col}  {files_col}  {mod_col}  {proj_col}  {target}\n"
         ));
     }
 
     out
 }
 
-/// Renders a summary table for global Cargo cache buckets.
+/// Renders a summary table for global developer cache buckets.
 pub fn render_cache_table(buckets: &[CacheBucketInfo], style: &Style) -> String {
     const BAR_W: usize = 8;
     let max_bytes = buckets.iter().map(|b| b.size_bytes).max().unwrap_or(0);
 
-    let rows: Vec<(u64, String, String, String, String, String)> = buckets
+    let rows: Vec<_> = buckets
         .iter()
         .map(|b| {
             let size = if b.exists {
@@ -306,6 +341,7 @@ pub fn render_cache_table(buckets: &[CacheBucketInfo], style: &Style) -> String 
                 "-".to_string()
             };
             let bar = size_bar(b.size_bytes, max_bytes, BAR_W);
+            let lang = b.ecosystem.short_label().to_string();
             let files = if b.exists {
                 b.file_count.to_string()
             } else {
@@ -313,10 +349,12 @@ pub fn render_cache_table(buckets: &[CacheBucketInfo], style: &Style) -> String 
             };
             (
                 b.size_bytes,
+                b.ecosystem,
                 size,
                 bar,
+                lang,
                 files,
-                b.bucket.rel_path().to_string(),
+                b.id.to_string(),
                 b.label.to_string(),
             )
         })
@@ -324,36 +362,42 @@ pub fn render_cache_table(buckets: &[CacheBucketInfo], style: &Style) -> String 
 
     let size_w = rows
         .iter()
-        .map(|r| r.1.len())
+        .map(|r| r.2.len())
         .max()
         .unwrap_or(0)
         .max("SIZE".len());
+    let lang_w = rows
+        .iter()
+        .map(|r| r.4.len())
+        .max()
+        .unwrap_or(0)
+        .max("LANG".len());
     let files_w = rows
         .iter()
-        .map(|r| r.3.len())
+        .map(|r| r.5.len())
         .max()
         .unwrap_or(0)
         .max("FILES".len());
     let name_w = rows
         .iter()
-        .map(|r| r.4.len())
+        .map(|r| r.6.len())
         .max()
         .unwrap_or(0)
         .max("BUCKET".len());
 
     let mut out = String::new();
     let header = format!(
-        "{:>size_w$}  {:<BAR_W$}  {:>files_w$}  {:<name_w$}  {}",
-        "SIZE", "USAGE", "FILES", "BUCKET", "DESCRIPTION"
+        "{:>size_w$}  {:<BAR_W$}  {:<lang_w$}  {:>files_w$}  {:<name_w$}  {}",
+        "SIZE", "USAGE", "LANG", "FILES", "BUCKET", "DESCRIPTION"
     );
     out.push_str(&style.bold(&header));
     out.push('\n');
 
-    let sep_len = size_w + BAR_W + files_w + name_w + 8 + "DESCRIPTION".len();
+    let sep_len = size_w + BAR_W + lang_w + files_w + name_w + 10 + "DESCRIPTION".len();
     out.push_str(&style.dim(&"─".repeat(sep_len)));
     out.push('\n');
 
-    for (bytes, size, bar, files, bucket, desc) in rows {
+    for (bytes, eco, size, bar, lang, files, bucket, desc) in rows {
         let size_col = if bytes == 0 {
             style.dim(&format!("{size:>size_w$}"))
         } else {
@@ -364,8 +408,9 @@ pub fn render_cache_table(buckets: &[CacheBucketInfo], style: &Style) -> String 
         } else {
             style.size_color(bytes, &bar)
         };
+        let lang_col = style.ecosystem_color(eco, &format!("{lang:<lang_w$}"));
         out.push_str(&format!(
-            "{size_col}  {bar_col}  {files:>files_w$}  {bucket:<name_w$}  {}\n",
+            "{size_col}  {bar_col}  {lang_col}  {files:>files_w$}  {bucket:<name_w$}  {}\n",
             style.dim(&desc)
         ));
     }
@@ -426,7 +471,10 @@ mod tests {
         let work = PathBuf::from("work");
         let app_target = work.join("app").join("target");
         let targets = vec![TargetInfo {
-            target_path: app_target,
+            ecosystem: Ecosystem::Rust,
+            target_path: app_target.clone(),
+            artifact_paths: vec![app_target],
+            artifact_summary: "target".to_string(),
             project_path: work.join("app"),
             project_name: "app".to_string(),
             is_workspace: true,
@@ -447,14 +495,17 @@ mod tests {
         );
         let normalized_table = table.replace('\\', "/");
         assert!(normalized_table.contains("USAGE"));
-        assert!(normalized_table.contains("PROJECT"));
+        assert!(normalized_table.contains("LANG"));
+        assert!(normalized_table.contains("rust"));
         assert!(normalized_table.contains("app [ws]"));
         assert!(normalized_table.contains("app/target"));
 
         let cache_table = render_cache_table(
             &[CacheBucketInfo {
-                bucket: CacheBucket::RegistryCache,
-                label: CacheBucket::RegistryCache.label(),
+                ecosystem: Ecosystem::Rust,
+                bucket: CacheBucket::CargoRegistryCache,
+                id: CacheBucket::CargoRegistryCache.id(),
+                label: CacheBucket::CargoRegistryCache.label(),
                 path: PathBuf::from("cargo").join("registry").join("cache"),
                 exists: true,
                 size_bytes: 4096,
@@ -462,7 +513,7 @@ mod tests {
             }],
             &Style { enabled: false },
         );
-        assert!(cache_table.contains("registry/cache"));
+        assert!(cache_table.contains("cargo/registry-cache"));
         assert!(cache_table.contains("4.00 KB"));
     }
 

@@ -1,25 +1,29 @@
-//! `rclean` is a fast, safe, interactive Rust build artifact and Cargo cache cleaner.
+//! `xclean` is a fast, safe, interactive multi-language developer build
+//! artifact and global cache cleaner.
 //!
 //! # Safety Guarantees
-//! - Verifies every target is a real non-symlink directory associated with a `Cargo.toml`.
-//! - Detects active `.cargo-lock` locks and skips projects currently being built by default.
-//! - Re-validates each target immediately before deletion and supports moving items to the OS Trash.
+//! - Verifies every artifact directory is a real non-symlink directory tied to a project marker file.
+//! - Applies ecosystem-specific guards (for example, `.venv` requires `pyvenv.cfg`, CMake `build/` requires `CMakeCache.txt`).
+//! - Detects active Cargo `.cargo-lock` locks and skips Rust projects currently being built by default.
+//! - Re-validates every path immediately before deletion and supports moving items to the OS Trash.
 //!
 //! # Modules
 //! - [`anim`] — Pure animation primitives (spinners, shimmer bars, ease-out counters, flash timers).
+//! - [`cache`] — Global developer cache discovery and cleanup across ecosystems.
+//! - [`cleaner`] — Parallel Permanent/Trash removal with pre-delete re-validation.
 //! - [`cli`] — Command-line arguments, subcommands, and human-readable size parsing.
 //! - [`config`] — Persistent TOML configuration loading, tilde expansion, and CLI merging.
-//! - [`scanner`] — Parallel discovery, custom `build.target-dir` detection, lock checks, and profile breakdowns.
-//! - [`cleaner`] — Parallel permanent or Trash deletion with pre-delete safety verification.
-//! - [`cache`] — Inspection and cleanup for global `$CARGO_HOME` / `~/.cargo` caches.
-//! - [`mod@format`] — Compact path display, tables with usage bars, and JSON report schemas.
-//! - [`tui`] — Minimalist full-screen interactive terminal UI built with `ratatui`.
+//! - [`ecosystem`] — Declarative registry of supported languages, markers, and safety checks.
+//! - [`mod@format`] — Compact path display, CLI tables, usage bars, and JSON report schemas.
+//! - [`scanner`] — Parallel multi-language project discovery, lock checks, and Rust breakdowns.
+//! - [`tui`] — Minimalist animated full-screen TUI built with `ratatui`.
 
 pub mod anim;
 pub mod cache;
 pub mod cleaner;
 pub mod cli;
 pub mod config;
+pub mod ecosystem;
 pub mod format;
 pub mod scanner;
 pub mod tui;
@@ -88,7 +92,7 @@ pub fn run_with_io<R: BufRead, W: Write, E: Write>(
     match cli.command.clone() {
         Some(Command::Completions { shell }) => {
             let mut cmd = Cli::command();
-            clap_complete::generate(shell, &mut cmd, "rclean", stdout);
+            clap_complete::generate(shell, &mut cmd, "xclean", stdout);
             Ok(0)
         }
         Some(Command::Config(args)) => handle_config(args, &cli, stdout),
@@ -156,11 +160,10 @@ fn handle_cache<R: BufRead, W: Write, E: Write>(
         enabled: io_ctx.stderr_is_tty && !args.no_color && !no_color_env && !args.json,
     };
 
-    let cargo_home = cache::resolve_cargo_home(args.cargo_home.as_deref())?;
     let pool = build_pool(args.jobs)?;
     let scan = run_in_pool(pool.as_ref(), || {
-        cache::scan_cargo_cache(&cargo_home, &args.only)
-    });
+        cache::scan_caches(args.cargo_home.as_deref(), &args.only, &args.langs)
+    })?;
     let mode = if args.trash {
         CleanMode::Trash
     } else {
@@ -170,20 +173,13 @@ fn handle_cache<R: BufRead, W: Write, E: Write>(
     let existing_count = scan.buckets.iter().filter(|b| b.exists).count();
 
     if !args.quiet && !args.json {
-        writeln!(
-            stdout,
-            "{}",
-            out_style.bold(&format!("Cargo home: {}", scan.cargo_home.display()))
-        )
-        .map_err(|e| e.to_string())?;
         let table = render_cache_table(&scan.buckets, &out_style);
         write!(stdout, "{table}").map_err(|e| e.to_string())?;
         writeln!(
             stdout,
             "{}",
             out_style.bold(&format!(
-                "Found {} cache bucket(s) ({} total) in {}",
-                existing_count,
+                "Found {existing_count} cache bucket(s) ({} total) in {}",
                 format_bytes(scan.total_size_bytes),
                 format_duration_ms(scan.elapsed_ms)
             ))
@@ -219,7 +215,7 @@ fn handle_cache<R: BufRead, W: Write, E: Write>(
         };
         write!(
             stdout,
-            "{action} {existing_count} Cargo cache bucket(s) and free {}? [y/N] ",
+            "{action} {existing_count} cache bucket(s) and free {}? [y/N] ",
             format_bytes(scan.total_size_bytes)
         )
         .map_err(|e| e.to_string())?;
@@ -234,7 +230,7 @@ fn handle_cache<R: BufRead, W: Write, E: Write>(
         }
     }
 
-    let summary = cache::clean_cargo_cache(&cargo_home, &scan.buckets, mode, &cancel);
+    let summary = cache::clean_caches(&scan.cargo_home, &scan.buckets, mode, &cancel);
 
     if !args.json {
         for item in summary
@@ -371,6 +367,7 @@ fn handle_clean<R: BufRead, W: Write, E: Write>(
 
     let scan_config = ScanConfig {
         roots: settings.paths.clone(),
+        ecosystems: settings.ecosystems.clone(),
         max_depth: settings.max_depth,
         min_size: settings.min_size,
         older_than_days: settings.older_than_days,
@@ -404,7 +401,6 @@ fn handle_clean<R: BufRead, W: Write, E: Write>(
     }
 
     let pool = build_pool(cli.jobs)?;
-
     let show_progress = io_ctx.stderr_is_tty && !cli.quiet && !cli.json;
     let home_dir = dirs::home_dir();
 
@@ -426,9 +422,7 @@ fn handle_clean<R: BufRead, W: Write, E: Write>(
             })
             .collect::<Vec<_>>()
             .join(", ");
-        pb.set_message(format!(
-            "Scanning {root_label} for Rust target directories..."
-        ));
+        pb.set_message(format!("Scanning {root_label} for project artifacts..."));
         pb.enable_steady_tick(Duration::from_millis(80));
         Some(pb)
     } else {
@@ -504,13 +498,10 @@ fn handle_clean<R: BufRead, W: Write, E: Write>(
         } else if !cli.quiet {
             let skipped = format_skip_notes(&scan_result);
             if skipped.is_empty() {
-                writeln!(stdout, "No Rust target directories found.").map_err(|e| e.to_string())?;
+                writeln!(stdout, "No project artifacts found.").map_err(|e| e.to_string())?;
             } else {
-                writeln!(
-                    stdout,
-                    "No matching Rust target directories found ({skipped})."
-                )
-                .map_err(|e| e.to_string())?;
+                writeln!(stdout, "No matching project artifacts found ({skipped}).")
+                    .map_err(|e| e.to_string())?;
             }
         }
         return Ok(0);
@@ -532,18 +523,14 @@ fn handle_clean<R: BufRead, W: Write, E: Write>(
         write!(stdout, "{table}").map_err(|e| e.to_string())?;
 
         let count = scan_result.targets.len();
-        let noun = if count == 1 {
-            "directory"
-        } else {
-            "directories"
-        };
+        let noun = if count == 1 { "project" } else { "projects" };
         let profile_note = if cli.profile == cli::CleanProfile::All {
             String::new()
         } else {
             format!(" [profile: {}]", cli.profile)
         };
         let summary_line = format!(
-            "Found {count} Rust target {noun} ({} reclaimable){} in {}",
+            "Found {count} {noun} ({} reclaimable){} in {}",
             format_bytes(scan_result.total_reclaimable_bytes),
             profile_note,
             format_duration_ms(scan_result.elapsed_ms)
@@ -590,18 +577,14 @@ fn handle_clean<R: BufRead, W: Write, E: Write>(
 
     if !cli.yes {
         let count = scan_result.targets.len();
-        let noun = if count == 1 {
-            "directory"
-        } else {
-            "directories"
-        };
+        let noun = if count == 1 { "project" } else { "projects" };
         let action = match delete_mode {
             CleanMode::Permanent => "Clean",
             CleanMode::Trash => "Move to Trash",
         };
         write!(
             stdout,
-            "{action} {count} target {noun} and free {}? [y/N] ",
+            "{action} {count} {noun} and free {}? [y/N] ",
             format_bytes(scan_result.total_reclaimable_bytes)
         )
         .map_err(|e| e.to_string())?;
@@ -626,7 +609,7 @@ fn handle_clean<R: BufRead, W: Write, E: Write>(
                 .unwrap_or_else(|_| ProgressStyle::default_bar())
                 .progress_chars("=> "),
         );
-        pb.set_message("Cleaning target directories...");
+        pb.set_message("Cleaning project artifacts...");
         Some(pb)
     } else {
         None
@@ -708,7 +691,7 @@ fn handle_clean<R: BufRead, W: Write, E: Write>(
             format!(" ({})", details.join(", "))
         };
         let msg = format!(
-            "{verb} {} target(s), freed {} in {}{suffix}.",
+            "{verb} {} project(s), freed {} in {}{suffix}.",
             clean_summary.cleaned_count,
             format_bytes(clean_summary.freed_bytes),
             format_duration_ms(clean_summary.elapsed_ms),

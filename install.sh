@@ -1,8 +1,8 @@
 #!/usr/bin/env sh
 set -eu
 
-REPO="okayfine996/rclean"
-BIN_NAME="rclean"
+REPO="okayfine996/xclean"
+BIN_NAME="xclean"
 
 choose_prefix() {
     if [ -n "${PREFIX:-}" ]; then
@@ -108,7 +108,7 @@ install_prebuilt() {
     fi
 
     target="$(detect_target)"
-    tag="${RCLEAN_VERSION:-$(fetch_latest_tag)}"
+    tag="${XCLEAN_VERSION:-$(fetch_latest_tag)}"
     archive="${BIN_NAME}-${tag}-${target}.tar.gz"
     base_url="https://github.com/$REPO/releases/download/$tag"
     prefix="$(choose_prefix)"
@@ -152,7 +152,7 @@ case "${1:-}" in
         printf 'Usage: install.sh [--from-source]\n'
         printf 'Environment variables:\n'
         printf '  PREFIX          Target directory (default: ~/.cargo/bin if present, else ~/.local/bin)\n'
-        printf '  RCLEAN_VERSION  Specific release tag to install (e.g. v0.1.0)\n'
+        printf '  XCLEAN_VERSION  Specific release tag to install (e.g. v0.2.0)\n'
         ;;
     *)
         printf 'Error: unknown argument: %s (use --help)\n' "$1" >&2

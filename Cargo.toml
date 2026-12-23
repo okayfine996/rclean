@@ -1,17 +1,17 @@
 [package]
-name = "rclean"
-version = "0.1.2"
+name = "xclean"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 authors = ["fine <litesky@foxmail.com>"]
-description = "A fast, safe, interactive Rust build artifact and Cargo cache cleaner."
+description = "A fast, safe, interactive multi-language developer build artifact and cache cleaner."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
-repository = "https://github.com/okayfine996/rclean"
-homepage = "https://github.com/okayfine996/rclean"
-documentation = "https://github.com/okayfine996/rclean#readme"
-keywords = ["rust", "cargo", "cleaner", "cli", "tui"]
-categories = ["command-line-utilities", "development-tools::cargo-plugins"]
+repository = "https://github.com/okayfine996/xclean"
+homepage = "https://github.com/okayfine996/xclean"
+documentation = "https://github.com/okayfine996/xclean#readme"
+keywords = ["cleaner", "developer-tools", "cli", "tui", "disk-space"]
+categories = ["command-line-utilities", "development-tools"]
 exclude = [".github/", "assets/", "install.sh", "scripts/", "README.zh-CN.md"]
 
 [dependencies]

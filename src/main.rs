@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::Parser;
-use rclean::cli::Cli;
+use xclean::cli::Cli;
 
 fn main() -> ExitCode {
     let cancel = Arc::new(AtomicBool::new(false));
@@ -15,7 +15,7 @@ fn main() -> ExitCode {
 
     let cli = Cli::parse();
 
-    match rclean::run(cli, cancel) {
+    match xclean::run(cli, cancel) {
         Ok(code) => ExitCode::from(code as u8),
         Err(err) => {
             eprintln!("Error: {err}");

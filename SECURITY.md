@@ -8,7 +8,7 @@
 
 ## Safety Guarantees
 
-Because **rclean** deletes files on disk, safety is a primary design requirement:
+Because **xclean** deletes files on disk, safety is a primary design requirement:
 
 - **No symlink traversal or deletion**: traversal uses `follow_links(false)` and target checks use `fs::symlink_metadata`.
 - **Strict Rust target validation**: standard targets must be named `target` and live directly beside a `Cargo.toml`; custom `build.target-dir` paths must not be a filesystem root or ancestor of the project.
@@ -22,7 +22,7 @@ Because **rclean** deletes files on disk, safety is a primary design requirement
 If you discover a security or data-loss vulnerability (for example, a path traversal bug, symlink bypass, or unintended deletion outside verified Rust build directories):
 
 1. **Please do not open a public issue.**
-2. Report it privately via email to **litesky@foxmail.com** or via GitHub Private Vulnerability Reporting on `okayfine996/rclean`.
-3. Include steps to reproduce, OS/version, and `rclean --version`.
+2. Report it privately via email to **litesky@foxmail.com** or via GitHub Private Vulnerability Reporting on `okayfine996/xclean`.
+3. Include steps to reproduce, OS/version, and `xclean --version`.
 
 You should receive an initial response within 72 hours. Once a fix is prepared, we will coordinate a release and credit reporters who wish to be acknowledged.

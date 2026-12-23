@@ -8,7 +8,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 fn bin_cmd() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_rclean"))
+    Command::new(env!("CARGO_BIN_EXE_xclean"))
 }
 
 fn create_rust_project(root: &Path, rel: &str, name: &str, bytes: usize) -> PathBuf {
@@ -36,12 +36,48 @@ fn create_maven_project(root: &Path, rel: &str) -> PathBuf {
     target
 }
 
+fn create_node_project(root: &Path, rel: &str, name: &str) -> (PathBuf, PathBuf) {
+    let project = root.join(rel);
+    let nm = project.join("node_modules");
+    let next = project.join(".next");
+    fs::create_dir_all(&nm).unwrap();
+    fs::create_dir_all(&next).unwrap();
+    fs::write(
+        project.join("package.json"),
+        format!("{{\"name\":\"{name}\"}}"),
+    )
+    .unwrap();
+    fs::write(nm.join("dep.js"), vec![b'n'; 512]).unwrap();
+    fs::write(next.join("cache.bin"), vec![b'x'; 256]).unwrap();
+    (nm, next)
+}
+
+fn create_python_project(root: &Path, rel: &str) -> (PathBuf, PathBuf) {
+    let project = root.join(rel);
+    let venv = project.join(".venv");
+    let pycache = project.join("__pycache__");
+    fs::create_dir_all(&venv).unwrap();
+    fs::create_dir_all(&pycache).unwrap();
+    fs::write(
+        project.join("pyproject.toml"),
+        "[project]\nname = \"pyapp\"\n",
+    )
+    .unwrap();
+    fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    fs::write(venv.join("lib.bin"), vec![b'p'; 300]).unwrap();
+    fs::write(pycache.join("app.pyc"), vec![b'c'; 100]).unwrap();
+    (venv, pycache)
+}
+
 #[test]
 fn dry_run_lists_targets_without_deleting() {
     let tmp = TempDir::new().unwrap();
     let r1 = create_rust_project(tmp.path(), "alpha", "alpha", 2048);
     let r2 = create_rust_project(tmp.path(), "sub/beta", "beta", 512);
     let maven = create_maven_project(tmp.path(), "java_app");
+    let plain_target = tmp.path().join("plain_app/target");
+    fs::create_dir_all(&plain_target).unwrap();
+    fs::write(plain_target.join("data.bin"), b"keep").unwrap();
     let node_rust = create_rust_project(tmp.path(), "node_modules/pkg", "pkg", 1024);
     let hidden_rust = create_rust_project(tmp.path(), ".hidden_dir/secret", "secret", 1024);
 
@@ -67,10 +103,12 @@ fn dry_run_lists_targets_without_deleting() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout).replace('\\', "/");
+    assert!(stdout.contains("LANG"), "stdout: {stdout}");
     assert!(stdout.contains("USAGE"), "stdout: {stdout}");
     assert!(stdout.contains("alpha/target"), "stdout: {stdout}");
     assert!(stdout.contains("sub/beta/target"), "stdout: {stdout}");
-    assert!(!stdout.contains("java_app/target"), "stdout: {stdout}");
+    assert!(stdout.contains("java_app/target"), "stdout: {stdout}");
+    assert!(!stdout.contains("plain_app/target"), "stdout: {stdout}");
     assert!(!stdout.contains("node_modules"), "stdout: {stdout}");
     assert!(!stdout.contains(".hidden_dir"), "stdout: {stdout}");
     assert!(stdout.contains("Dry run enabled"), "stdout: {stdout}");
@@ -78,6 +116,7 @@ fn dry_run_lists_targets_without_deleting() {
     assert!(r1.exists());
     assert!(r2.exists());
     assert!(maven.exists());
+    assert!(plain_target.exists());
     assert!(node_rust.exists());
     assert!(hidden_rust.exists());
     #[cfg(unix)]
@@ -85,7 +124,7 @@ fn dry_run_lists_targets_without_deleting() {
 }
 
 #[test]
-fn one_click_yes_deletes_only_rust_targets() {
+fn one_click_yes_with_lang_rust_deletes_only_rust_targets() {
     let tmp = TempDir::new().unwrap();
     let r1 = create_rust_project(tmp.path(), "alpha", "alpha", 4096);
     let r2 = create_rust_project(tmp.path(), "nested/beta", "beta", 1024);
@@ -106,7 +145,7 @@ fn one_click_yes_deletes_only_rust_targets() {
     };
 
     let output = bin_cmd()
-        .args(["--no-config", "-y"])
+        .args(["--no-config", "--lang", "rust", "-y"])
         .arg(tmp.path())
         .output()
         .unwrap();
@@ -125,6 +164,205 @@ fn one_click_yes_deletes_only_rust_targets() {
     assert!(real_external.join("important.txt").exists());
     #[cfg(unix)]
     assert!(symlink_target.symlink_metadata().is_ok());
+}
+
+#[test]
+fn multi_language_discovery_and_cleanup() {
+    let tmp = TempDir::new().unwrap();
+    let rust_t = create_rust_project(tmp.path(), "rs_app", "rs_app", 512);
+    let (node_nm, node_next) = create_node_project(tmp.path(), "web_app", "web_app");
+    let (py_venv, py_cache) = create_python_project(tmp.path(), "py_app");
+    let maven_t = create_maven_project(tmp.path(), "jvm_app");
+
+    // Swift SPM
+    let swift_proj = tmp.path().join("swift_app");
+    let swift_build = swift_proj.join(".build");
+    fs::create_dir_all(&swift_build).unwrap();
+    fs::write(
+        swift_proj.join("Package.swift"),
+        "// swift-tools-version:5.9\n",
+    )
+    .unwrap();
+    fs::write(swift_build.join("out"), vec![b's'; 128]).unwrap();
+
+    // CMake C++
+    let cpp_proj = tmp.path().join("cpp_app");
+    let cpp_build = cpp_proj.join("build");
+    fs::create_dir_all(&cpp_build).unwrap();
+    fs::write(cpp_proj.join("CMakeLists.txt"), "project(cpp_app)\n").unwrap();
+    fs::write(
+        cpp_build.join("CMakeCache.txt"),
+        "CMAKE_BUILD_TYPE:STRING=Debug\n",
+    )
+    .unwrap();
+    fs::write(cpp_build.join("app.o"), vec![b'o'; 128]).unwrap();
+
+    // Zig
+    let zig_proj = tmp.path().join("zig_app");
+    let zig_out = zig_proj.join("zig-out");
+    let zig_cache = zig_proj.join(".zig-cache");
+    fs::create_dir_all(&zig_out).unwrap();
+    fs::create_dir_all(&zig_cache).unwrap();
+    fs::write(zig_proj.join("build.zig"), "pub fn build() void {}\n").unwrap();
+    fs::write(zig_out.join("bin"), vec![b'z'; 128]).unwrap();
+    fs::write(zig_cache.join("obj"), vec![b'z'; 64]).unwrap();
+
+    // Flutter/Dart
+    let flutter_proj = tmp.path().join("flutter_app");
+    let flutter_build = flutter_proj.join("build");
+    let dart_tool = flutter_proj.join(".dart_tool");
+    fs::create_dir_all(&flutter_build).unwrap();
+    fs::create_dir_all(&dart_tool).unwrap();
+    fs::write(flutter_proj.join("pubspec.yaml"), "name: flutter_app\n").unwrap();
+    fs::write(flutter_build.join("app.apk"), vec![b'f'; 128]).unwrap();
+    fs::write(dart_tool.join("package_config.json"), "{}").unwrap();
+
+    // .NET
+    let dotnet_proj = tmp.path().join("dotnet_app");
+    let dotnet_obj = dotnet_proj.join("obj");
+    let dotnet_bin_dbg = dotnet_proj.join("bin/Debug");
+    fs::create_dir_all(&dotnet_obj).unwrap();
+    fs::create_dir_all(&dotnet_bin_dbg).unwrap();
+    fs::write(dotnet_proj.join("dotnet_app.csproj"), "<Project/>").unwrap();
+    fs::write(dotnet_obj.join("project.assets.json"), "{}").unwrap();
+    fs::write(dotnet_bin_dbg.join("app.dll"), vec![b'd'; 128]).unwrap();
+
+    let dry = bin_cmd()
+        .args(["--no-config", "--dry-run", "--json"])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let json: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(json["matched_count"], 9, "json: {json}");
+
+    let clean = bin_cmd()
+        .args(["--no-config", "-y"])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(clean.status.success());
+
+    assert!(!rust_t.exists());
+    assert!(!node_nm.exists());
+    assert!(!node_next.exists());
+    assert!(!py_venv.exists());
+    assert!(!py_cache.exists());
+    assert!(!maven_t.exists());
+    assert!(!swift_build.exists());
+    assert!(!cpp_build.exists());
+    assert!(!zig_out.exists());
+    assert!(!zig_cache.exists());
+    assert!(!flutter_build.exists());
+    assert!(!dart_tool.exists());
+    assert!(!dotnet_obj.exists());
+    assert!(!dotnet_proj.join("bin").exists());
+
+    // Source files & manifests remain intact.
+    assert!(tmp.path().join("rs_app/Cargo.toml").exists());
+    assert!(tmp.path().join("web_app/package.json").exists());
+    assert!(tmp.path().join("py_app/pyproject.toml").exists());
+    assert!(tmp.path().join("jvm_app/pom.xml").exists());
+    assert!(tmp.path().join("swift_app/Package.swift").exists());
+    assert!(tmp.path().join("cpp_app/CMakeLists.txt").exists());
+    assert!(tmp.path().join("zig_app/build.zig").exists());
+    assert!(tmp.path().join("flutter_app/pubspec.yaml").exists());
+    assert!(tmp.path().join("dotnet_app/dotnet_app.csproj").exists());
+}
+
+#[test]
+fn multi_language_safety_guards() {
+    let tmp = TempDir::new().unwrap();
+
+    // Fake venv without pyvenv.cfg or python binary.
+    let py = tmp.path().join("fake_py");
+    fs::create_dir_all(py.join("venv")).unwrap();
+    fs::write(py.join("pyproject.toml"), "[project]\nname = \"fake_py\"\n").unwrap();
+    fs::write(py.join("venv/notes.txt"), b"important").unwrap();
+
+    // CMake build/ without CMakeCache.txt.
+    let cpp = tmp.path().join("fake_cpp");
+    fs::create_dir_all(cpp.join("build")).unwrap();
+    fs::write(cpp.join("CMakeLists.txt"), "project(fake_cpp)\n").unwrap();
+    fs::write(cpp.join("build/manual.txt"), b"important").unwrap();
+
+    // Random unmarked target/.
+    let plain = tmp.path().join("plain_dir/target");
+    fs::create_dir_all(&plain).unwrap();
+    fs::write(plain.join("data.txt"), b"important").unwrap();
+
+    // Symlinked node_modules.
+    let ext = tmp.path().join("real_deps");
+    fs::create_dir_all(&ext).unwrap();
+    fs::write(ext.join("keep.js"), b"keep").unwrap();
+    #[cfg(unix)]
+    let node_link = {
+        let proj = tmp.path().join("linked_node");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("package.json"), "{\"name\":\"linked\"}").unwrap();
+        let link = proj.join("node_modules");
+        std::os::unix::fs::symlink(&ext, &link).unwrap();
+        link
+    };
+
+    let out = bin_cmd()
+        .args(["--no-config", "--dry-run", "--json"])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["matched_count"], 0, "json: {json}");
+    assert!(py.join("venv/notes.txt").exists());
+    assert!(cpp.join("build/manual.txt").exists());
+    assert!(plain.join("data.txt").exists());
+    assert!(ext.join("keep.js").exists());
+    #[cfg(unix)]
+    assert!(node_link.symlink_metadata().is_ok());
+}
+
+#[test]
+fn lang_filter_and_polyglot_monorepo() {
+    let tmp = TempDir::new().unwrap();
+    let poly = tmp.path().join("poly");
+    fs::create_dir_all(poly.join("src")).unwrap();
+    fs::create_dir_all(poly.join("target/debug")).unwrap();
+    fs::create_dir_all(poly.join("node_modules")).unwrap();
+    fs::write(
+        poly.join("Cargo.toml"),
+        "[package]\nname = \"poly_rs\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(poly.join("package.json"), "{\"name\":\"poly_web\"}").unwrap();
+    fs::write(poly.join("target/debug/bin"), vec![b'r'; 256]).unwrap();
+    fs::write(poly.join("node_modules/pkg.js"), vec![b'n'; 256]).unwrap();
+    let _py = create_python_project(tmp.path(), "py_only");
+
+    let out = bin_cmd()
+        .args(["--no-config", "--lang", "rust,node", "--dry-run", "--json"])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["matched_count"], 2, "json: {json}");
+    let ecos: Vec<&str> = json["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["ecosystem"].as_str().unwrap())
+        .collect();
+    assert!(ecos.contains(&"rust"));
+    assert!(ecos.contains(&"node"));
+    assert!(!ecos.contains(&"python"));
 }
 
 #[test]
@@ -374,7 +612,7 @@ fn locked_target_skipped_by_default_and_cleaned_with_include_locked() {
 #[test]
 fn config_init_show_path_and_protected_paths() {
     let tmp = TempDir::new().unwrap();
-    let cfg_path = tmp.path().join("cfg/rclean.toml");
+    let cfg_path = tmp.path().join("cfg/xclean.toml");
     let workspace = tmp.path().join("ws");
     let kept = create_rust_project(&workspace, "keep_me", "keep_me", 256);
     let cleaned = create_rust_project(&workspace, "clean_me", "clean_me", 256);
@@ -399,7 +637,7 @@ fn config_init_show_path_and_protected_paths() {
         .output()
         .unwrap();
     assert!(path_out.status.success());
-    assert!(String::from_utf8_lossy(&path_out.stdout).contains("rclean.toml"));
+    assert!(String::from_utf8_lossy(&path_out.stdout).contains("xclean.toml"));
 
     // Protect keep_me via config file (use TOML literal strings for Windows backslashes).
     fs::write(
@@ -437,7 +675,7 @@ fn config_init_show_path_and_protected_paths() {
 }
 
 #[test]
-fn cargo_cache_subcommand_dry_run_and_clean() {
+fn global_cache_subcommand_dry_run_and_clean() {
     let tmp = TempDir::new().unwrap();
     let cargo_home = tmp.path().join("cargo");
     fs::create_dir_all(cargo_home.join("registry/cache")).unwrap();
@@ -446,7 +684,7 @@ fn cargo_cache_subcommand_dry_run_and_clean() {
     fs::write(cargo_home.join("registry/src/foo.rs"), vec![0u8; 1024]).unwrap();
 
     let dry = bin_cmd()
-        .args(["cache", "--cargo-home"])
+        .args(["cache", "--lang", "rust", "--cargo-home"])
         .arg(&cargo_home)
         .args(["--dry-run", "--json"])
         .output()
@@ -461,12 +699,16 @@ fn cargo_cache_subcommand_dry_run_and_clean() {
     assert_eq!(json["total_size_bytes"], 1536);
 
     let clean = bin_cmd()
-        .args(["cache", "--cargo-home"])
+        .args(["cache", "--lang", "rust", "--cargo-home"])
         .arg(&cargo_home)
-        .args(["--only", "registry-cache", "-y", "--json"])
+        .args(["--only", "cargo-registry-cache", "-y", "--json"])
         .output()
         .unwrap();
-    assert!(clean.status.success());
+    assert!(
+        clean.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
     let json: Value = serde_json::from_slice(&clean.stdout).unwrap();
     assert_eq!(json["mode"], "cleaned");
     assert_eq!(json["freed_bytes"], 512);
@@ -478,11 +720,11 @@ fn cargo_cache_subcommand_dry_run_and_clean() {
 fn completions_subcommand_generates_zsh_and_bash() {
     let zsh = bin_cmd().args(["completions", "zsh"]).output().unwrap();
     assert!(zsh.status.success());
-    assert!(String::from_utf8_lossy(&zsh.stdout).contains("rclean"));
+    assert!(String::from_utf8_lossy(&zsh.stdout).contains("xclean"));
 
     let bash = bin_cmd().args(["completions", "bash"]).output().unwrap();
     assert!(bash.status.success());
-    assert!(String::from_utf8_lossy(&bash.stdout).contains("_rclean"));
+    assert!(String::from_utf8_lossy(&bash.stdout).contains("_xclean"));
 }
 
 #[test]

@@ -8,13 +8,16 @@ use rayon::prelude::*;
 use serde::Serialize;
 use walkdir::WalkDir;
 
-use crate::cleaner::{CleanMode, remove_directory};
+use crate::cleaner::{CleanMode, remove_directory, remove_directory_force_readonly};
 use crate::cli::CacheBucket;
+use crate::ecosystem::Ecosystem;
 
-/// Metadata for a single global Cargo cache bucket.
+/// Metadata for a single global developer cache bucket.
 #[derive(Debug, Clone, Serialize)]
 pub struct CacheBucketInfo {
+    pub ecosystem: Ecosystem,
     pub bucket: CacheBucket,
+    pub id: &'static str,
     pub label: &'static str,
     pub path: PathBuf,
     pub exists: bool,
@@ -22,7 +25,7 @@ pub struct CacheBucketInfo {
     pub file_count: u64,
 }
 
-/// Outcome of scanning global Cargo cache directories.
+/// Outcome of scanning global developer cache directories.
 #[derive(Debug, Clone)]
 pub struct CacheScanResult {
     pub cargo_home: PathBuf,
@@ -34,6 +37,7 @@ pub struct CacheScanResult {
 /// Outcome of attempting to clean a single cache bucket.
 #[derive(Debug, Clone, Serialize)]
 pub struct CacheCleanItemResult {
+    pub ecosystem: Ecosystem,
     pub bucket: CacheBucket,
     pub path: PathBuf,
     pub size_bytes: u64,
@@ -42,7 +46,7 @@ pub struct CacheCleanItemResult {
     pub error: Option<String>,
 }
 
-/// Aggregated outcome of cleaning global Cargo caches.
+/// Aggregated outcome of cleaning global developer caches.
 #[derive(Debug, Clone)]
 pub struct CacheCleanSummary {
     pub results: Vec<CacheCleanItemResult>,
@@ -71,40 +75,144 @@ pub fn resolve_cargo_home(override_path: Option<&Path>) -> Result<PathBuf, Strin
         .ok_or_else(|| "unable to determine CARGO_HOME or user home directory".to_string())
 }
 
-/// Scans selected (or all) global Cargo cache buckets in parallel.
-pub fn scan_cargo_cache(cargo_home: &Path, selected: &[CacheBucket]) -> CacheScanResult {
-    let start = Instant::now();
-    let bucket_list: Vec<CacheBucket> = if selected.is_empty() {
-        CacheBucket::ALL.to_vec()
-    } else {
-        let mut seen = HashSet::new();
-        selected
-            .iter()
-            .copied()
-            .filter(|b| seen.insert(*b))
-            .collect()
-    };
+/// Resolves the platform-standard directory path for a given [`CacheBucket`].
+pub fn resolve_bucket_path(
+    bucket: CacheBucket,
+    cargo_home: &Path,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    let cache_dir = dirs::cache_dir();
 
-    let buckets: Vec<CacheBucketInfo> = bucket_list
-        .into_par_iter()
-        .map(|bucket| inspect_bucket(cargo_home, bucket))
-        .collect();
-
-    let total_size_bytes = buckets.iter().map(|b| b.size_bytes).sum();
-
-    CacheScanResult {
-        cargo_home: cargo_home.to_path_buf(),
-        buckets,
-        total_size_bytes,
-        elapsed_ms: start.elapsed().as_millis(),
+    match bucket {
+        CacheBucket::CargoRegistryCache => Some(cargo_home.join("registry/cache")),
+        CacheBucket::CargoRegistrySrc => Some(cargo_home.join("registry/src")),
+        CacheBucket::CargoGitCheckouts => Some(cargo_home.join("git/checkouts")),
+        CacheBucket::CargoGitDb => Some(cargo_home.join("git/db")),
+        CacheBucket::NpmCache => {
+            if cfg!(windows) {
+                dirs::data_local_dir().map(|d| d.join("npm-cache"))
+            } else {
+                home.map(|h| h.join(".npm"))
+            }
+        }
+        CacheBucket::PnpmStore => {
+            if cfg!(target_os = "macos") {
+                home.map(|h| h.join("Library/pnpm/store"))
+            } else if cfg!(windows) {
+                dirs::data_local_dir().map(|d| d.join("pnpm/store"))
+            } else {
+                dirs::data_local_dir().map(|d| d.join("pnpm/store"))
+            }
+        }
+        CacheBucket::YarnCache => {
+            if cfg!(target_os = "macos") {
+                home.map(|h| h.join("Library/Caches/Yarn"))
+            } else {
+                cache_dir.map(|d| d.join("yarn"))
+            }
+        }
+        CacheBucket::PipCache => cache_dir.map(|d| d.join("pip")),
+        CacheBucket::UvCache => {
+            if let Some(env_uv) = std::env::var_os("UV_CACHE_DIR")
+                && !env_uv.is_empty()
+            {
+                return Some(PathBuf::from(env_uv));
+            }
+            if cfg!(target_os = "macos") {
+                home.map(|h| h.join(".cache/uv"))
+            } else {
+                cache_dir.map(|d| d.join("uv"))
+            }
+        }
+        CacheBucket::GradleCache => home.map(|h| h.join(".gradle/caches")),
+        CacheBucket::MavenRepo => home.map(|h| h.join(".m2/repository")),
+        CacheBucket::GoBuildCache => {
+            if let Some(env_go) = std::env::var_os("GOCACHE")
+                && !env_go.is_empty()
+            {
+                return Some(PathBuf::from(env_go));
+            }
+            cache_dir.map(|d| d.join("go-build"))
+        }
+        CacheBucket::GoModCache => {
+            if let Some(env_mod) = std::env::var_os("GOMODCACHE")
+                && !env_mod.is_empty()
+            {
+                return Some(PathBuf::from(env_mod));
+            }
+            if let Some(gopath) = std::env::var_os("GOPATH")
+                && !gopath.is_empty()
+            {
+                return Some(PathBuf::from(gopath).join("pkg/mod"));
+            }
+            home.map(|h| h.join("go/pkg/mod"))
+        }
+        CacheBucket::XcodeDerivedData => {
+            if cfg!(target_os = "macos") {
+                home.map(|h| h.join("Library/Developer/Xcode/DerivedData"))
+            } else {
+                None
+            }
+        }
     }
 }
 
-fn inspect_bucket(cargo_home: &Path, bucket: CacheBucket) -> CacheBucketInfo {
-    let path = cargo_home.join(bucket.rel_path());
+/// Scans global developer cache buckets across supported ecosystems in parallel.
+pub fn scan_caches(
+    cargo_home_override: Option<&Path>,
+    selected_buckets: &[CacheBucket],
+    langs: &[Ecosystem],
+) -> Result<CacheScanResult, String> {
+    let start = Instant::now();
+    let cargo_home = resolve_cargo_home(cargo_home_override)?;
+    let home = dirs::home_dir();
+
+    let bucket_list: Vec<CacheBucket> = if !selected_buckets.is_empty() {
+        let mut seen = HashSet::new();
+        selected_buckets
+            .iter()
+            .copied()
+            .filter(|b| seen.insert(*b))
+            .filter(|b| langs.is_empty() || langs.contains(&b.ecosystem()))
+            .collect()
+    } else {
+        CacheBucket::ALL
+            .into_iter()
+            .filter(|b| langs.is_empty() || langs.contains(&b.ecosystem()))
+            .collect()
+    };
+
+    let mut buckets: Vec<CacheBucketInfo> = bucket_list
+        .into_par_iter()
+        .filter_map(|bucket| {
+            let path = resolve_bucket_path(bucket, &cargo_home, home.as_deref())?;
+            Some(inspect_bucket(bucket, path))
+        })
+        .collect();
+
+    buckets.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| a.ecosystem.cmp(&b.ecosystem))
+            .then_with(|| a.id.cmp(b.id))
+    });
+
+    let total_size_bytes = buckets.iter().map(|b| b.size_bytes).sum();
+
+    Ok(CacheScanResult {
+        cargo_home,
+        buckets,
+        total_size_bytes,
+        elapsed_ms: start.elapsed().as_millis(),
+    })
+}
+
+fn inspect_bucket(bucket: CacheBucket, path: PathBuf) -> CacheBucketInfo {
     let Ok(meta) = fs::symlink_metadata(&path) else {
         return CacheBucketInfo {
+            ecosystem: bucket.ecosystem(),
             bucket,
+            id: bucket.id(),
             label: bucket.label(),
             path,
             exists: false,
@@ -115,7 +223,9 @@ fn inspect_bucket(cargo_home: &Path, bucket: CacheBucket) -> CacheBucketInfo {
 
     if !meta.file_type().is_dir() {
         return CacheBucketInfo {
+            ecosystem: bucket.ecosystem(),
             bucket,
+            id: bucket.id(),
             label: bucket.label(),
             path,
             exists: false,
@@ -154,7 +264,9 @@ fn inspect_bucket(cargo_home: &Path, bucket: CacheBucket) -> CacheBucketInfo {
     }
 
     CacheBucketInfo {
+        ecosystem: bucket.ecosystem(),
         bucket,
+        id: bucket.id(),
         label: bucket.label(),
         path,
         exists: true,
@@ -163,21 +275,24 @@ fn inspect_bucket(cargo_home: &Path, bucket: CacheBucket) -> CacheBucketInfo {
     }
 }
 
-/// Cleans the selected global Cargo cache buckets, verifying each path matches
-/// `<cargo_home>/<bucket_rel_path>` and is a real non-symlink directory.
-pub fn clean_cargo_cache(
+/// Cleans the selected global cache buckets, verifying each path matches its
+/// expected resolved directory and is a real non-symlink directory.
+pub fn clean_caches(
     cargo_home: &Path,
     buckets: &[CacheBucketInfo],
     mode: CleanMode,
     cancel: &AtomicBool,
 ) -> CacheCleanSummary {
     let start = Instant::now();
+    let home = dirs::home_dir();
+
     let results: Vec<CacheCleanItemResult> = buckets
         .iter()
         .filter(|b| b.exists)
         .map(|info| {
             if cancel.load(Ordering::Relaxed) {
                 return CacheCleanItemResult {
+                    ecosystem: info.ecosystem,
                     bucket: info.bucket,
                     path: info.path.clone(),
                     size_bytes: info.size_bytes,
@@ -187,27 +302,36 @@ pub fn clean_cargo_cache(
                 };
             }
 
-            let expected = cargo_home.join(info.bucket.rel_path());
-            let is_valid = info.path == expected
+            let expected = resolve_bucket_path(info.bucket, cargo_home, home.as_deref());
+            let is_valid = expected.as_deref() == Some(info.path.as_path())
                 && fs::symlink_metadata(&info.path)
                     .map(|m| m.file_type().is_dir())
                     .unwrap_or(false);
 
             if !is_valid {
                 return CacheCleanItemResult {
+                    ecosystem: info.ecosystem,
                     bucket: info.bucket,
                     path: info.path.clone(),
                     size_bytes: info.size_bytes,
                     removed: false,
                     cancelled: false,
                     error: Some(
-                        "Refused to remove: path is not a valid Cargo cache directory".to_string(),
+                        "Refused to remove: path is not a valid developer cache directory"
+                            .to_string(),
                     ),
                 };
             }
 
-            match remove_directory(&info.path, mode) {
+            let res = if info.bucket == CacheBucket::GoModCache {
+                remove_directory_force_readonly(&info.path, mode)
+            } else {
+                remove_directory(&info.path, mode)
+            };
+
+            match res {
                 Ok(()) => CacheCleanItemResult {
+                    ecosystem: info.ecosystem,
                     bucket: info.bucket,
                     path: info.path.clone(),
                     size_bytes: info.size_bytes,
@@ -216,6 +340,7 @@ pub fn clean_cargo_cache(
                     error: None,
                 },
                 Err(err) => CacheCleanItemResult {
+                    ecosystem: info.ecosystem,
                     bucket: info.bucket,
                     path: info.path.clone(),
                     size_bytes: info.size_bytes,
@@ -260,7 +385,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn scans_and_cleans_selected_cache_buckets() {
+    fn scans_and_cleans_selected_cargo_buckets_by_lang() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
         fs::create_dir_all(home.join("registry/cache/index")).unwrap();
@@ -268,16 +393,21 @@ mod tests {
         fs::write(home.join("registry/cache/index/a.crate"), vec![0u8; 400]).unwrap();
         fs::write(home.join("registry/src/index/lib.rs"), vec![0u8; 600]).unwrap();
 
-        let scan = scan_cargo_cache(home, &[]);
+        let scan = scan_caches(Some(home), &[], &[Ecosystem::Rust]).unwrap();
         assert_eq!(scan.buckets.len(), 4);
         assert_eq!(scan.total_size_bytes, 1000);
 
-        let only_cache = scan_cargo_cache(home, &[CacheBucket::RegistryCache]);
+        let only_cache = scan_caches(
+            Some(home),
+            &[CacheBucket::CargoRegistryCache],
+            &[Ecosystem::Rust],
+        )
+        .unwrap();
         assert_eq!(only_cache.buckets.len(), 1);
         assert_eq!(only_cache.total_size_bytes, 400);
 
         let cancel = AtomicBool::new(false);
-        let summary = clean_cargo_cache(home, &only_cache.buckets, CleanMode::Permanent, &cancel);
+        let summary = clean_caches(home, &only_cache.buckets, CleanMode::Permanent, &cancel);
         assert_eq!(summary.cleaned_count, 1);
         assert_eq!(summary.failed_count, 0);
         assert_eq!(summary.freed_bytes, 400);

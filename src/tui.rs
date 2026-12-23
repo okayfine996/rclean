@@ -28,6 +28,7 @@ use crate::anim::{
 use crate::cache::{self, CacheBucketInfo, CacheCleanSummary, CacheScanResult};
 use crate::cleaner::{self, CleanMode, CleanSummary};
 use crate::cli::{CleanProfile, SortField};
+use crate::ecosystem::Ecosystem;
 use crate::format::{display_compact_path, format_age, format_bytes, format_duration_ms};
 use crate::scanner::{self, ScanConfig, ScanProgress, ScanResult, TargetInfo};
 
@@ -79,7 +80,7 @@ impl From<CleanSummary> for DoneSummary {
     fn from(s: CleanSummary) -> Self {
         Self {
             mode: s.mode,
-            label: "target(s)",
+            label: "project(s)",
             cleaned_count: s.cleaned_count,
             failed_count: s.failed_count,
             cancelled_count: s.cancelled_count,
@@ -163,6 +164,7 @@ pub struct TuiState {
     pub scan_path: Option<PathBuf>,
     pub scan_elapsed_ms: Option<u128>,
     pub sort: SortField,
+    pub lang_filter: Option<Ecosystem>,
     pub search_active: bool,
     pub search_query: String,
     pub delete_mode: CleanMode,
@@ -200,6 +202,7 @@ impl TuiState {
             scan_path: None,
             scan_elapsed_ms: None,
             sort: opts.sort,
+            lang_filter: None,
             search_active: false,
             search_query: String::new(),
             delete_mode: opts.delete_mode,
@@ -264,7 +267,11 @@ impl TuiState {
     pub fn finish_cache_scan(&mut self, res: CacheScanResult, now: Instant) {
         self.cache_scanning = false;
         self.cache_home = Some(res.cargo_home);
-        self.cache_buckets = res.buckets;
+        self.cache_buckets = res
+            .buckets
+            .into_iter()
+            .filter(|b| b.exists && b.size_bytes > 0)
+            .collect();
         self.cache_selected
             .retain(|p| self.cache_buckets.iter().any(|b| b.exists && &b.path == p));
         if self.cache_buckets.is_empty() {
@@ -310,17 +317,55 @@ impl TuiState {
         self.apply_filter();
     }
 
+    pub fn present_ecosystems(&self) -> Vec<Ecosystem> {
+        let mut ecos: Vec<Ecosystem> = self.items.iter().map(|i| i.ecosystem).collect();
+        ecos.sort();
+        ecos.dedup();
+        ecos
+    }
+
+    pub fn cycle_lang_filter(&mut self, now: Instant) {
+        if self.active_tab != ActiveTab::Targets {
+            return;
+        }
+        let present = self.present_ecosystems();
+        if present.is_empty() {
+            self.lang_filter = None;
+            return;
+        }
+        self.lang_filter = match self.lang_filter {
+            None => Some(present[0]),
+            Some(current) => match present.iter().position(|&e| e == current) {
+                Some(idx) if idx + 1 < present.len() => Some(present[idx + 1]),
+                _ => None,
+            },
+        };
+        self.apply_filter();
+        self.sync_counter_targets(now);
+        self.status_message = Some(match self.lang_filter {
+            Some(eco) => format!("Language filter: {eco}"),
+            None => "Language filter: all".to_string(),
+        });
+    }
+
     pub fn apply_filter(&mut self) {
         let query = self.search_query.trim().to_ascii_lowercase();
+        let lang_filter = self.lang_filter;
         self.filtered_indices = self
             .items
             .iter()
             .enumerate()
             .filter(|(_, item)| {
+                if let Some(eco) = lang_filter
+                    && item.ecosystem != eco
+                {
+                    return false;
+                }
                 if query.is_empty() {
                     return true;
                 }
                 item.project_name.to_ascii_lowercase().contains(&query)
+                    || item.ecosystem.short_label().contains(&query)
                     || item
                         .target_path
                         .to_string_lossy()
@@ -694,6 +739,7 @@ fn spawn_scan_workers(
     cancel: Arc<AtomicBool>,
     tx: mpsc::Sender<WorkerMsg>,
 ) {
+    let cache_langs = scan_config.ecosystems.clone();
     let tx_targets = tx.clone();
     let cancel_targets = Arc::clone(&cancel);
     thread::spawn(move || {
@@ -720,8 +766,7 @@ fn spawn_scan_workers(
     });
 
     thread::spawn(move || {
-        if let Ok(cargo_home) = cache::resolve_cargo_home(None) {
-            let result = cache::scan_cargo_cache(&cargo_home, &[]);
+        if let Ok(result) = cache::scan_caches(None, &[], &cache_langs) {
             let _ = tx.send(WorkerMsg::CacheFinished(result));
         }
     });
@@ -1175,6 +1220,7 @@ fn handle_key(
         KeyCode::Char('n') => state.clear_selection(),
         KeyCode::Char('o') => state.select_older_than_days(7, now_secs),
         KeyCode::Char('s') => state.cycle_sort(),
+        KeyCode::Char('l') => state.cycle_lang_filter(now),
         KeyCode::Char('t') => state.toggle_delete_mode(),
         KeyCode::Char('?') => state.toggle_help(),
         KeyCode::Char('r') => {
@@ -1222,10 +1268,19 @@ fn start_clean_worker(
             let feed: Vec<CleanFeedEntry> = targets
                 .iter()
                 .map(|t| CleanFeedEntry {
-                    label: t.project_name.clone(),
+                    label: format!("[{}] {}", t.ecosystem.short_label(), t.project_name),
                     bytes: t.reclaimable_bytes,
                     status: CleanFeedStatus::Cleaning,
                     error: None,
+                })
+                .collect();
+            let labels: std::collections::HashMap<PathBuf, String> = targets
+                .iter()
+                .map(|t| {
+                    (
+                        t.target_path.clone(),
+                        format!("[{}] {}", t.ecosystem.short_label(), t.project_name),
+                    )
                 })
                 .collect();
             let total = targets.len();
@@ -1249,11 +1304,9 @@ fn start_clean_worker(
                     allow_locked,
                     &cancel_bg,
                     |item| {
-                        let label = item
-                            .target_path
-                            .parent()
-                            .and_then(|p| p.file_name())
-                            .map(|n| n.to_string_lossy().into_owned())
+                        let label = labels
+                            .get(&item.target_path)
+                            .cloned()
                             .unwrap_or_else(|| item.target_path.display().to_string());
                         let _ = tx_bg.send(WorkerMsg::CleanItem {
                             label,
@@ -1280,7 +1333,7 @@ fn start_clean_worker(
             let feed: Vec<CleanFeedEntry> = buckets
                 .iter()
                 .map(|b| CleanFeedEntry {
-                    label: b.bucket.rel_path().to_string(),
+                    label: b.id.to_string(),
                     bytes: b.size_bytes,
                     status: CleanFeedStatus::Cleaning,
                     error: None,
@@ -1298,10 +1351,10 @@ fn start_clean_worker(
             };
 
             thread::spawn(move || {
-                let summary = cache::clean_cargo_cache(&cargo_home, &buckets, mode, &cancel_bg);
+                let summary = cache::clean_caches(&cargo_home, &buckets, mode, &cancel_bg);
                 for item in &summary.results {
                     let _ = tx_bg.send(WorkerMsg::CleanItem {
-                        label: item.bucket.rel_path().to_string(),
+                        label: item.bucket.id().to_string(),
                         bytes: item.size_bytes,
                         removed: item.removed,
                         cancelled: item.cancelled,
@@ -1416,9 +1469,9 @@ fn draw_header(f: &mut Frame<'_>, area: Rect, state: &TuiState, now: Instant) {
 
     let targets_bytes = format_bytes(state.total_reclaimable_bytes());
     let cache_label = if state.cache_scanning {
-        format!("Cache {}", spinner_frame(state.anim_tick))
+        format!("Caches {}", spinner_frame(state.anim_tick))
     } else {
-        format!("Cache {}", format_bytes(state.cache_total_bytes()))
+        format!("Caches {}", format_bytes(state.cache_total_bytes()))
     };
 
     let targets_style = if state.active_tab == ActiveTab::Targets {
@@ -1443,14 +1496,14 @@ fn draw_header(f: &mut Frame<'_>, area: Rect, state: &TuiState, now: Instant) {
 
     let mut spans = vec![
         Span::styled(
-            format!("{brand_dot} rclean"),
+            format!("{brand_dot} xclean"),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw("  "),
         Span::styled(
-            format!("Targets {} ({targets_bytes})", state.items.len()),
+            format!("Projects {} ({targets_bytes})", state.items.len()),
             targets_style,
         ),
         Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
@@ -1474,6 +1527,17 @@ fn draw_header(f: &mut Frame<'_>, area: Rect, state: &TuiState, now: Instant) {
         mode_label,
         Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
     ));
+
+    if state.active_tab == ActiveTab::Targets
+        && let Some(eco) = state.lang_filter
+    {
+        spans.push(Span::styled(
+            format!(" · lang: {eco}"),
+            Style::default()
+                .fg(ecosystem_color(eco))
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
 
     if state.active_tab == ActiveTab::Targets && state.sort != SortField::Size {
         spans.push(Span::styled(
@@ -1533,6 +1597,21 @@ fn draw_search_bar(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         ),
     ]);
     f.render_widget(Paragraph::new(line), area);
+}
+
+fn ecosystem_color(eco: Ecosystem) -> Color {
+    match eco {
+        Ecosystem::Rust => Color::Red,
+        Ecosystem::Node => Color::Green,
+        Ecosystem::Python => Color::Yellow,
+        Ecosystem::Java => Color::Magenta,
+        Ecosystem::Swift => Color::Cyan,
+        Ecosystem::Go => Color::Cyan,
+        Ecosystem::Cpp => Color::Blue,
+        Ecosystem::Zig => Color::Yellow,
+        Ecosystem::Flutter => Color::Blue,
+        Ecosystem::Dotnet => Color::Magenta,
+    }
 }
 
 fn format_display_location(item: &TargetInfo, cwd: Option<&Path>, home: Option<&Path>) -> String {
@@ -1669,16 +1748,28 @@ fn draw_targets_table(
                 Color::DarkGray
             };
 
-            let mut project_spans = vec![Span::styled(
-                item.project_name.clone(),
-                Style::default().fg(name_color).add_modifier(
-                    if is_active || is_selected || is_flashing {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    },
+            let mut project_spans = vec![
+                Span::styled(
+                    format!("[{:^7}] ", item.ecosystem.short_label()),
+                    Style::default()
+                        .fg(ecosystem_color(item.ecosystem))
+                        .add_modifier(if is_active || is_selected {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
                 ),
-            )];
+                Span::styled(
+                    item.project_name.clone(),
+                    Style::default().fg(name_color).add_modifier(
+                        if is_active || is_selected || is_flashing {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        },
+                    ),
+                ),
+            ];
             if !tags.is_empty() {
                 project_spans.push(Span::styled(
                     format!(" [{}]", tags.join(",")),
@@ -1711,10 +1802,12 @@ fn draw_targets_table(
         .collect();
 
     if rows.is_empty() && !state.scanning {
-        let msg = if state.search_query.is_empty() {
-            "No Rust target directories found. Press Tab for Cargo cache or r to rescan."
+        let msg = if state.search_query.is_empty() && state.lang_filter.is_none() {
+            "No project build artifacts found. Press Tab for Caches or r to rescan."
+        } else if !state.search_query.is_empty() {
+            "No matching projects. Press Esc to clear filter."
         } else {
-            "No matching targets. Press Esc to clear filter."
+            "No projects for this language. Press l to cycle language filter."
         };
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
@@ -1746,7 +1839,7 @@ fn draw_cache_table(
     area: Rect,
     state: &TuiState,
     table_state: &mut TableState,
-    home: Option<&Path>,
+    _home: Option<&Path>,
     now: Instant,
 ) {
     if state.cache_scanning {
@@ -1760,7 +1853,7 @@ fn draw_cache_table(
                 Style::default().fg(Color::Cyan),
             ),
             Span::styled(
-                "  Inspecting global Cargo cache...",
+                "  Inspecting global developer caches...",
                 Style::default().fg(Color::Gray),
             ),
         ]);
@@ -1844,7 +1937,21 @@ fn draw_cache_table(
                 )),
                 Cell::from(Line::from(vec![
                     Span::styled(
-                        bucket.bucket.rel_path(),
+                        format!("[{:^6}] ", bucket.ecosystem.short_label()),
+                        Style::default()
+                            .fg(if empty {
+                                Color::DarkGray
+                            } else {
+                                ecosystem_color(bucket.ecosystem)
+                            })
+                            .add_modifier(if is_active || is_selected {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                    Span::styled(
+                        bucket.id,
                         Style::default()
                             .fg(if empty { Color::DarkGray } else { Color::White })
                             .add_modifier(if is_active || is_selected {
@@ -1868,14 +1975,9 @@ fn draw_cache_table(
         .collect();
 
     if rows.is_empty() {
-        let cargo_hint = state
-            .cache_home
-            .as_deref()
-            .map(|p| display_compact_path(p, None, home))
-            .unwrap_or_else(|| "~/.cargo".to_string());
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                format!("No Cargo cache found at {cargo_hint}."),
+                "No non-empty global developer caches found. Press r to rescan.",
                 Style::default().fg(Color::DarkGray),
             ))),
             area,
@@ -1905,25 +2007,31 @@ fn draw_detail_line(f: &mut Frame<'_>, area: Rect, state: &TuiState, _now: Insta
             Style::default().fg(Color::Yellow),
         ))
     } else if state.active_tab == ActiveTab::Cache {
-        let cargo_path = state
-            .cache_home
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "~/.cargo".to_string());
-        Line::from(Span::styled(
-            format!("Cargo home: {cargo_path}"),
-            Style::default().fg(Color::DarkGray),
-        ))
+        let text = if let Some(bucket) = state.current_cache_bucket() {
+            format!(
+                "{} · {}",
+                bucket.ecosystem.short_label(),
+                bucket.path.display()
+            )
+        } else {
+            "Global caches across Cargo, Node, Python, Java, Go, and Xcode".to_string()
+        };
+        Line::from(Span::styled(text, Style::default().fg(Color::DarkGray)))
     } else if let Some(item) = state.current_item() {
-        let mut spans = vec![Span::styled(
+        let detail = if item.ecosystem == Ecosystem::Rust {
             format!(
                 "debug {} · release {} · inc {}",
                 format_bytes(item.breakdown.debug_bytes),
                 format_bytes(item.breakdown.release_bytes),
                 format_bytes(item.breakdown.incremental_bytes),
-            ),
-            Style::default().fg(Color::DarkGray),
-        )];
+            )
+        } else {
+            format!(
+                "artifacts: {} · {} files",
+                item.artifact_summary, item.file_count
+            )
+        };
+        let mut spans = vec![Span::styled(detail, Style::default().fg(Color::DarkGray))];
         if item.is_locked {
             spans.push(Span::styled(
                 " · LOCKED",
@@ -1938,12 +2046,12 @@ fn draw_detail_line(f: &mut Frame<'_>, area: Rect, state: &TuiState, _now: Insta
         Line::from(spans)
     } else if state.scanning {
         Line::from(Span::styled(
-            "Streaming targets as they are discovered...",
+            "Streaming projects as they are discovered...",
             Style::default().fg(Color::DarkGray),
         ))
     } else {
         Line::from(Span::styled(
-            "Press r to rescan or Tab to inspect Cargo cache.",
+            "Press r to rescan or Tab to inspect Caches.",
             Style::default().fg(Color::DarkGray),
         ))
     };
@@ -1965,6 +2073,8 @@ fn draw_footer(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         Line::from(vec![
             key_span("Tab"),
             label_span(" switch  "),
+            key_span("l"),
+            label_span(" lang  "),
             key_span("Space"),
             label_span(" select  "),
             key_span("a"),
@@ -1997,13 +2107,13 @@ fn label_span(text: &'static str) -> Span<'static> {
 }
 
 fn draw_help_modal(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let popup = centered_fixed_rect(58, 15, area);
+    let popup = centered_fixed_rect(58, 16, area);
     f.render_widget(Clear, popup);
 
     let mut lines = vec![
         Line::from(vec![
             key_span("  Tab / 1 2 "),
-            label_span("Switch Targets / Cargo Cache"),
+            label_span("Switch Projects / Caches"),
         ]),
         Line::from(vec![
             key_span("  ↑/↓ j/k   "),
@@ -2019,11 +2129,15 @@ fn draw_help_modal(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         ]),
         Line::from(vec![
             key_span("  o         "),
-            label_span("Select targets older than 7 days"),
+            label_span("Select projects older than 7 days"),
+        ]),
+        Line::from(vec![
+            key_span("  l         "),
+            label_span("Cycle language filter (Projects)"),
         ]),
         Line::from(vec![
             key_span("  /         "),
-            label_span("Live search filter (Targets)"),
+            label_span("Live search filter (Projects)"),
         ]),
         Line::from(vec![
             key_span("  s         "),
@@ -2035,7 +2149,7 @@ fn draw_help_modal(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         ]),
         Line::from(vec![
             key_span("  r         "),
-            label_span("Rescan targets and Cargo cache"),
+            label_span("Rescan projects and caches"),
         ]),
         Line::from(vec![
             key_span("  Enter     "),
@@ -2048,15 +2162,25 @@ fn draw_help_modal(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            format!("  {}  ({} files)", item.project_name, item.file_count),
+            format!(
+                "  [{}] {}  ({} files)",
+                item.ecosystem.short_label(),
+                item.project_name,
+                item.file_count
+            ),
             Style::default().fg(Color::White),
         )));
-        lines.push(Line::from(Span::styled(
+        let detail = if item.ecosystem == Ecosystem::Rust {
             format!(
                 "  doc {} · other {}",
                 format_bytes(item.breakdown.doc_bytes),
                 format_bytes(item.breakdown.other_bytes)
-            ),
+            )
+        } else {
+            format!("  artifacts: {}", item.artifact_summary)
+        };
+        lines.push(Line::from(Span::styled(
+            detail,
             Style::default().fg(Color::DarkGray),
         )));
     }
@@ -2083,7 +2207,7 @@ fn draw_confirm_modal(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         ActiveTab::Targets => (
             state.selected.len(),
             state.selected_total_bytes(),
-            "target(s)",
+            "project(s)",
         ),
         ActiveTab::Cache => (
             state.cache_selected.len(),
@@ -2334,9 +2458,19 @@ mod tests {
     use crate::cli::CacheBucket;
     use crate::scanner::ProfileBreakdown;
 
-    fn sample_item(name: &str, bytes: u64, age_secs: u64, locked: bool) -> TargetInfo {
+    fn sample_item_eco(
+        eco: Ecosystem,
+        name: &str,
+        bytes: u64,
+        age_secs: u64,
+        locked: bool,
+    ) -> TargetInfo {
+        let target_path = PathBuf::from(format!("/work/{name}/target"));
         TargetInfo {
-            target_path: PathBuf::from(format!("/work/{name}/target")),
+            ecosystem: eco,
+            target_path: target_path.clone(),
+            artifact_paths: vec![target_path],
+            artifact_summary: "target".to_string(),
             project_path: PathBuf::from(format!("/work/{name}")),
             project_name: name.to_string(),
             is_workspace: false,
@@ -2348,6 +2482,10 @@ mod tests {
             last_modified_secs: Some(age_secs),
             breakdown: ProfileBreakdown::default(),
         }
+    }
+
+    fn sample_item(name: &str, bytes: u64, age_secs: u64, locked: bool) -> TargetInfo {
+        sample_item_eco(Ecosystem::Rust, name, bytes, age_secs, locked)
     }
 
     fn default_opts() -> TuiOptions {
@@ -2455,22 +2593,26 @@ mod tests {
         assert!(!state.scanning);
         assert_eq!(state.scan_elapsed_ms, Some(42));
 
-        // Cache tab workflow.
+        // Cache tab workflow (empty buckets are filtered out automatically).
         state.finish_cache_scan(
             CacheScanResult {
                 cargo_home: PathBuf::from("/fake/.cargo"),
                 buckets: vec![
                     CacheBucketInfo {
-                        bucket: CacheBucket::RegistryCache,
-                        label: CacheBucket::RegistryCache.label(),
+                        ecosystem: Ecosystem::Rust,
+                        bucket: CacheBucket::CargoRegistryCache,
+                        id: CacheBucket::CargoRegistryCache.id(),
+                        label: CacheBucket::CargoRegistryCache.label(),
                         path: PathBuf::from("/fake/.cargo/registry/cache"),
                         exists: true,
                         size_bytes: 4096,
                         file_count: 10,
                     },
                     CacheBucketInfo {
-                        bucket: CacheBucket::GitDb,
-                        label: CacheBucket::GitDb.label(),
+                        ecosystem: Ecosystem::Rust,
+                        bucket: CacheBucket::CargoGitDb,
+                        id: CacheBucket::CargoGitDb.id(),
+                        label: CacheBucket::CargoGitDb.label(),
                         path: PathBuf::from("/fake/.cargo/git/db"),
                         exists: false,
                         size_bytes: 0,
@@ -2482,15 +2624,41 @@ mod tests {
             },
             t0,
         );
+        assert_eq!(state.cache_buckets.len(), 1);
         state.switch_tab(ActiveTab::Cache, t0);
         state.toggle_current_at(t0);
         assert_eq!(state.cache_selected.len(), 1);
         assert_eq!(state.cache_selected_total_bytes(), 4096);
         assert!(state.flash.any_active(t0));
+    }
 
-        // Empty bucket cannot be selected.
-        state.move_down();
-        state.toggle_current_at(t0);
-        assert_eq!(state.cache_selected.len(), 1);
+    #[test]
+    fn tui_state_cycle_lang_filter() {
+        let now = Instant::now();
+        let items = vec![
+            sample_item_eco(Ecosystem::Node, "web", 300, 100, false),
+            sample_item_eco(Ecosystem::Rust, "api", 500, 200, false),
+            sample_item_eco(Ecosystem::Python, "ml", 400, 300, false),
+        ];
+        let mut state = TuiState::new(items, default_opts());
+        assert_eq!(state.lang_filter, None);
+        assert_eq!(state.filtered_indices.len(), 3);
+
+        state.cycle_lang_filter(now);
+        assert_eq!(state.lang_filter, Some(Ecosystem::Rust));
+        assert_eq!(state.filtered_indices.len(), 1);
+        assert_eq!(state.current_item().unwrap().project_name, "api");
+
+        state.cycle_lang_filter(now);
+        assert_eq!(state.lang_filter, Some(Ecosystem::Node));
+        assert_eq!(state.current_item().unwrap().project_name, "web");
+
+        state.cycle_lang_filter(now);
+        assert_eq!(state.lang_filter, Some(Ecosystem::Python));
+        assert_eq!(state.current_item().unwrap().project_name, "ml");
+
+        state.cycle_lang_filter(now);
+        assert_eq!(state.lang_filter, None);
+        assert_eq!(state.filtered_indices.len(), 3);
     }
 }
