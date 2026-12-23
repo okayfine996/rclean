@@ -45,7 +45,7 @@ jobs:
           Compress-Archive -Path "target/${{ matrix.target }}/release/xclean.exe", "README.md", "LICENSE-MIT", "LICENSE-APACHE" `
             -DestinationPath "xclean-${{ github.ref_name }}-${{ matrix.target }}.zip"
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: xclean-${{ github.ref_name }}-${{ matrix.target }}.*
