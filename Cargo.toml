@@ -19,7 +19,7 @@ clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 crossterm = "0.28"
 ctrlc = "3"
-dirs = "6"
+dirs = "7"
 indicatif = "0.17"
 ratatui = "0.29"
 rayon = "1"
