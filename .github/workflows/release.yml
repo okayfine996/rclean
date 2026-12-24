@@ -56,7 +56,10 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.label }}
-          path: xclean-${{ github.ref_name }}-*.{tar.gz,zip}
+          if-no-files-found: error
+          path: |
+            xclean-${{ github.ref_name }}-*.tar.gz
+            xclean-${{ github.ref_name }}-*.zip
 
   publish:
     name: Publish GitHub Release
