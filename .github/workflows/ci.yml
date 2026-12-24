@@ -3,7 +3,15 @@ name: CI
 on:
   push:
     branches: [main, master]
+    paths-ignore:
+      - "assets/**"
   pull_request:
+    paths-ignore:
+      - "assets/**"
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -11,13 +19,14 @@ env:
 jobs:
   check:
     name: Format, Clippy, Docs & Test (${{ matrix.os }})
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

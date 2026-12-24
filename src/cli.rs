@@ -5,7 +5,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use serde::Serialize;
 
-use crate::ecosystem::Ecosystem;
+use crate::ecosystem::{ArtifactKind, Ecosystem};
 
 /// A fast, safe, interactive multi-language developer build artifact and cache cleaner.
 #[derive(Debug, Clone, Parser)]
@@ -20,6 +20,10 @@ pub struct Cli {
     /// Restrict scanning to specific ecosystems (comma-separated or repeatable).
     #[arg(short = 'l', long = "lang", value_enum, value_delimiter = ',')]
     pub langs: Vec<Ecosystem>,
+
+    /// Filter artifacts by kind: `all`, `build` (pure rebuildable outputs), or `deps` (downloaded dependencies).
+    #[arg(long, value_enum)]
+    pub kind: Option<KindFilter>,
 
     /// Skip confirmation prompt and delete immediately.
     #[arg(short, long)]
@@ -251,6 +255,55 @@ impl fmt::Display for SortField {
     }
 }
 
+/// Filter separating pure rebuildable build outputs from downloaded dependencies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KindFilter {
+    #[default]
+    All,
+    Build,
+    Deps,
+}
+
+impl KindFilter {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Build,
+            Self::Build => Self::Deps,
+            Self::Deps => Self::All,
+        }
+    }
+
+    pub fn matches(self, kind: ArtifactKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Build => kind == ArtifactKind::Build,
+            Self::Deps => kind == ArtifactKind::Deps,
+        }
+    }
+
+    pub fn parse_str(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "build" => Ok(Self::Build),
+            "deps" | "dep" | "dependencies" => Ok(Self::Deps),
+            other => Err(format!(
+                "invalid kind filter '{other}' (expected all, build, or deps)"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for KindFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::All => f.write_str("all"),
+            Self::Build => f.write_str("build"),
+            Self::Deps => f.write_str("deps"),
+        }
+    }
+}
+
 /// Supported global developer cache buckets across ecosystems.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ValueEnum, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -263,9 +316,11 @@ pub enum CacheBucket {
     CargoGitCheckouts,
     #[value(alias = "git-db")]
     CargoGitDb,
+    CargoTargetDir,
     NpmCache,
     PnpmStore,
     YarnCache,
+    BunCache,
     PipCache,
     UvCache,
     GradleCache,
@@ -273,17 +328,23 @@ pub enum CacheBucket {
     GoBuildCache,
     GoModCache,
     XcodeDerivedData,
+    SwiftPmCache,
+    CocoaPodsCache,
+    PubCache,
+    HomebrewCache,
 }
 
 impl CacheBucket {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 20] = [
         Self::CargoRegistryCache,
         Self::CargoRegistrySrc,
         Self::CargoGitCheckouts,
         Self::CargoGitDb,
+        Self::CargoTargetDir,
         Self::NpmCache,
         Self::PnpmStore,
         Self::YarnCache,
+        Self::BunCache,
         Self::PipCache,
         Self::UvCache,
         Self::GradleCache,
@@ -291,6 +352,10 @@ impl CacheBucket {
         Self::GoBuildCache,
         Self::GoModCache,
         Self::XcodeDerivedData,
+        Self::SwiftPmCache,
+        Self::CocoaPodsCache,
+        Self::PubCache,
+        Self::HomebrewCache,
     ];
 
     pub fn ecosystem(self) -> Ecosystem {
@@ -298,12 +363,15 @@ impl CacheBucket {
             Self::CargoRegistryCache
             | Self::CargoRegistrySrc
             | Self::CargoGitCheckouts
-            | Self::CargoGitDb => Ecosystem::Rust,
-            Self::NpmCache | Self::PnpmStore | Self::YarnCache => Ecosystem::Node,
+            | Self::CargoGitDb
+            | Self::CargoTargetDir => Ecosystem::Rust,
+            Self::NpmCache | Self::PnpmStore | Self::YarnCache | Self::BunCache => Ecosystem::Node,
             Self::PipCache | Self::UvCache => Ecosystem::Python,
             Self::GradleCache | Self::MavenRepo => Ecosystem::Java,
             Self::GoBuildCache | Self::GoModCache => Ecosystem::Go,
-            Self::XcodeDerivedData => Ecosystem::Swift,
+            Self::XcodeDerivedData | Self::SwiftPmCache | Self::CocoaPodsCache => Ecosystem::Swift,
+            Self::PubCache => Ecosystem::Flutter,
+            Self::HomebrewCache => Ecosystem::System,
         }
     }
 
@@ -313,9 +381,11 @@ impl CacheBucket {
             Self::CargoRegistrySrc => "cargo/registry-src",
             Self::CargoGitCheckouts => "cargo/git-checkouts",
             Self::CargoGitDb => "cargo/git-db",
+            Self::CargoTargetDir => "cargo/target-dir",
             Self::NpmCache => "npm-cache",
             Self::PnpmStore => "pnpm-store",
             Self::YarnCache => "yarn-cache",
+            Self::BunCache => "bun-cache",
             Self::PipCache => "pip-cache",
             Self::UvCache => "uv-cache",
             Self::GradleCache => "gradle-cache",
@@ -323,6 +393,10 @@ impl CacheBucket {
             Self::GoBuildCache => "go-build-cache",
             Self::GoModCache => "go-mod-cache",
             Self::XcodeDerivedData => "xcode-derived-data",
+            Self::SwiftPmCache => "swiftpm-cache",
+            Self::CocoaPodsCache => "cocoapods-cache",
+            Self::PubCache => "pub-cache",
+            Self::HomebrewCache => "homebrew-cache",
         }
     }
 
@@ -332,9 +406,11 @@ impl CacheBucket {
             Self::CargoRegistrySrc => "Cargo unpacked crate sources",
             Self::CargoGitCheckouts => "Cargo git dependency checkouts",
             Self::CargoGitDb => "Cargo bare git repositories",
+            Self::CargoTargetDir => "Cargo shared CARGO_TARGET_DIR",
             Self::NpmCache => "npm package cache",
             Self::PnpmStore => "pnpm content-addressable store",
             Self::YarnCache => "Yarn package cache",
+            Self::BunCache => "Bun package install cache",
             Self::PipCache => "pip HTTP & wheel cache",
             Self::UvCache => "uv package cache",
             Self::GradleCache => "Gradle dependency & build cache",
@@ -342,6 +418,10 @@ impl CacheBucket {
             Self::GoBuildCache => "Go build cache",
             Self::GoModCache => "Go downloaded module cache",
             Self::XcodeDerivedData => "Xcode DerivedData builds",
+            Self::SwiftPmCache => "SwiftPM global repository cache",
+            Self::CocoaPodsCache => "CocoaPods spec & pod cache",
+            Self::PubCache => "Dart / Flutter pub cache",
+            Self::HomebrewCache => "Homebrew downloaded bottles & archives",
         }
     }
 }

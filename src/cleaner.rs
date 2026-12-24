@@ -8,7 +8,7 @@ use serde::Serialize;
 use walkdir::WalkDir;
 
 use crate::cli::CleanProfile;
-use crate::ecosystem::{self, Ecosystem};
+use crate::ecosystem::{self, ArtifactKind, Ecosystem};
 use crate::scanner::{self, TargetInfo};
 
 /// Deletion strategy for cleaning project artifacts and global caches.
@@ -162,6 +162,25 @@ fn clean_single_target(
             removed: false,
             cancelled: false,
             error: Some("Skipped: target is locked by an active Cargo build".to_string()),
+        };
+    }
+
+    if target.ecosystem == Ecosystem::Python
+        && target.kind == ArtifactKind::Deps
+        && !allow_locked
+        && target
+            .artifact_paths
+            .iter()
+            .any(|p| scanner::is_active_python_venv(p))
+    {
+        return CleanItemResult {
+            ecosystem: target.ecosystem,
+            target_path: target.target_path.clone(),
+            artifact_paths: target.artifact_paths.clone(),
+            size_bytes: target.reclaimable_bytes,
+            removed: false,
+            cancelled: false,
+            error: Some("Skipped: virtual environment is active ($VIRTUAL_ENV)".to_string()),
         };
     }
 
@@ -324,6 +343,7 @@ mod tests {
         let artifact_summary = ecosystem::format_artifact_summary(&artifact_paths);
         TargetInfo {
             ecosystem,
+            kind: ArtifactKind::Build,
             target_path,
             artifact_paths,
             artifact_summary,

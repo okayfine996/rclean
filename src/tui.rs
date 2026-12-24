@@ -27,8 +27,8 @@ use crate::anim::{
 };
 use crate::cache::{self, CacheBucketInfo, CacheCleanSummary, CacheScanResult};
 use crate::cleaner::{self, CleanMode, CleanSummary};
-use crate::cli::{CleanProfile, SortField};
-use crate::ecosystem::Ecosystem;
+use crate::cli::{CleanProfile, KindFilter, SortField};
+use crate::ecosystem::{ArtifactKind, Ecosystem};
 use crate::format::{display_compact_path, format_age, format_bytes, format_duration_ms};
 use crate::scanner::{self, ScanConfig, ScanProgress, ScanResult, TargetInfo};
 
@@ -165,6 +165,7 @@ pub struct TuiState {
     pub scan_elapsed_ms: Option<u128>,
     pub sort: SortField,
     pub lang_filter: Option<Ecosystem>,
+    pub kind_filter: KindFilter,
     pub search_active: bool,
     pub search_query: String,
     pub delete_mode: CleanMode,
@@ -203,6 +204,7 @@ impl TuiState {
             scan_elapsed_ms: None,
             sort: opts.sort,
             lang_filter: None,
+            kind_filter: KindFilter::All,
             search_active: false,
             search_query: String::new(),
             delete_mode: opts.delete_mode,
@@ -348,14 +350,28 @@ impl TuiState {
         });
     }
 
+    pub fn cycle_kind_filter(&mut self, now: Instant) {
+        if self.active_tab != ActiveTab::Targets {
+            return;
+        }
+        self.kind_filter = self.kind_filter.next();
+        self.apply_filter();
+        self.sync_counter_targets(now);
+        self.status_message = Some(format!("Kind filter: {}", self.kind_filter));
+    }
+
     pub fn apply_filter(&mut self) {
         let query = self.search_query.trim().to_ascii_lowercase();
         let lang_filter = self.lang_filter;
+        let kind_filter = self.kind_filter;
         self.filtered_indices = self
             .items
             .iter()
             .enumerate()
             .filter(|(_, item)| {
+                if !kind_filter.matches(item.kind) {
+                    return false;
+                }
                 if let Some(eco) = lang_filter
                     && item.ecosystem != eco
                 {
@@ -460,10 +476,20 @@ impl TuiState {
                 };
                 let item = &self.items[idx];
                 if item.is_locked && !self.allow_locked {
-                    self.status_message = Some(format!(
-                        "'{}' is locked by Cargo (pass --include-locked to override)",
-                        item.project_name
-                    ));
+                    let msg = if item.ecosystem == Ecosystem::Python
+                        && item.kind == ArtifactKind::Deps
+                    {
+                        format!(
+                            "'{}' is active via $VIRTUAL_ENV (pass --include-locked to override)",
+                            item.project_name
+                        )
+                    } else {
+                        format!(
+                            "'{}' is locked by Cargo (pass --include-locked to override)",
+                            item.project_name
+                        )
+                    };
+                    self.status_message = Some(msg);
                     return;
                 }
                 self.status_message = None;
@@ -1221,6 +1247,7 @@ fn handle_key(
         KeyCode::Char('o') => state.select_older_than_days(7, now_secs),
         KeyCode::Char('s') => state.cycle_sort(),
         KeyCode::Char('l') => state.cycle_lang_filter(now),
+        KeyCode::Char('c') => state.cycle_kind_filter(now),
         KeyCode::Char('t') => state.toggle_delete_mode(),
         KeyCode::Char('?') => state.toggle_help(),
         KeyCode::Char('r') => {
@@ -1539,6 +1566,19 @@ fn draw_header(f: &mut Frame<'_>, area: Rect, state: &TuiState, now: Instant) {
         ));
     }
 
+    if state.active_tab == ActiveTab::Targets && state.kind_filter != KindFilter::All {
+        spans.push(Span::styled(
+            format!(" · kind: {}", state.kind_filter),
+            Style::default()
+                .fg(if state.kind_filter == KindFilter::Build {
+                    Color::Green
+                } else {
+                    Color::Yellow
+                })
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
     if state.active_tab == ActiveTab::Targets && state.sort != SortField::Size {
         spans.push(Span::styled(
             format!(" · {}", state.sort),
@@ -1611,6 +1651,7 @@ fn ecosystem_color(eco: Ecosystem) -> Color {
         Ecosystem::Zig => Color::Yellow,
         Ecosystem::Flutter => Color::Blue,
         Ecosystem::Dotnet => Color::Magenta,
+        Ecosystem::System => Color::Cyan,
     }
 }
 
@@ -1726,6 +1767,9 @@ fn draw_targets_table(
             .style(Style::default().fg(age_color));
 
             let mut tags = Vec::new();
+            if item.kind == ArtifactKind::Deps {
+                tags.push("deps");
+            }
             if item.is_workspace {
                 tags.push("ws");
             }
@@ -1802,10 +1846,15 @@ fn draw_targets_table(
         .collect();
 
     if rows.is_empty() && !state.scanning {
-        let msg = if state.search_query.is_empty() && state.lang_filter.is_none() {
+        let msg = if state.search_query.is_empty()
+            && state.lang_filter.is_none()
+            && state.kind_filter == KindFilter::All
+        {
             "No project build artifacts found. Press Tab for Caches or r to rescan."
         } else if !state.search_query.is_empty() {
             "No matching projects. Press Esc to clear filter."
+        } else if state.kind_filter != KindFilter::All {
+            "No projects for this filter. Press c (kind) or l (lang) to cycle."
         } else {
             "No projects for this language. Press l to cycle language filter."
         };
@@ -2075,6 +2124,8 @@ fn draw_footer(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             label_span(" switch  "),
             key_span("l"),
             label_span(" lang  "),
+            key_span("c"),
+            label_span(" kind  "),
             key_span("Space"),
             label_span(" select  "),
             key_span("a"),
@@ -2107,7 +2158,7 @@ fn label_span(text: &'static str) -> Span<'static> {
 }
 
 fn draw_help_modal(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let popup = centered_fixed_rect(58, 16, area);
+    let popup = centered_fixed_rect(58, 17, area);
     f.render_widget(Clear, popup);
 
     let mut lines = vec![
@@ -2134,6 +2185,10 @@ fn draw_help_modal(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         Line::from(vec![
             key_span("  l         "),
             label_span("Cycle language filter (Projects)"),
+        ]),
+        Line::from(vec![
+            key_span("  c         "),
+            label_span("Cycle kind filter (all / build / deps)"),
         ]),
         Line::from(vec![
             key_span("  /         "),
@@ -2468,6 +2523,7 @@ mod tests {
         let target_path = PathBuf::from(format!("/work/{name}/target"));
         TargetInfo {
             ecosystem: eco,
+            kind: ArtifactKind::Build,
             target_path: target_path.clone(),
             artifact_paths: vec![target_path],
             artifact_summary: "target".to_string(),
@@ -2660,5 +2716,31 @@ mod tests {
         state.cycle_lang_filter(now);
         assert_eq!(state.lang_filter, None);
         assert_eq!(state.filtered_indices.len(), 3);
+    }
+
+    #[test]
+    fn tui_state_cycle_kind_filter() {
+        let now = Instant::now();
+        let build_item = sample_item_eco(Ecosystem::Node, "web-build", 200, 100, false);
+        let mut deps_item = sample_item_eco(Ecosystem::Node, "web-deps", 500, 100, false);
+        deps_item.kind = ArtifactKind::Deps;
+
+        let mut state = TuiState::new(vec![build_item, deps_item], default_opts());
+        assert_eq!(state.kind_filter, KindFilter::All);
+        assert_eq!(state.filtered_indices.len(), 2);
+
+        state.cycle_kind_filter(now);
+        assert_eq!(state.kind_filter, KindFilter::Build);
+        assert_eq!(state.filtered_indices.len(), 1);
+        assert_eq!(state.current_item().unwrap().project_name, "web-build");
+
+        state.cycle_kind_filter(now);
+        assert_eq!(state.kind_filter, KindFilter::Deps);
+        assert_eq!(state.filtered_indices.len(), 1);
+        assert_eq!(state.current_item().unwrap().project_name, "web-deps");
+
+        state.cycle_kind_filter(now);
+        assert_eq!(state.kind_filter, KindFilter::All);
+        assert_eq!(state.filtered_indices.len(), 2);
     }
 }

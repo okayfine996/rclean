@@ -88,6 +88,17 @@ pub fn resolve_bucket_path(
         CacheBucket::CargoRegistrySrc => Some(cargo_home.join("registry/src")),
         CacheBucket::CargoGitCheckouts => Some(cargo_home.join("git/checkouts")),
         CacheBucket::CargoGitDb => Some(cargo_home.join("git/db")),
+        CacheBucket::CargoTargetDir => {
+            let env_target = std::env::var_os("CARGO_TARGET_DIR")?;
+            if env_target.is_empty() {
+                return None;
+            }
+            let path = PathBuf::from(env_target);
+            if !is_safe_custom_cache_dir(&path, home) {
+                return None;
+            }
+            Some(path)
+        }
         CacheBucket::NpmCache => {
             if cfg!(windows) {
                 dirs::data_local_dir().map(|d| d.join("npm-cache"))
@@ -96,10 +107,22 @@ pub fn resolve_bucket_path(
             }
         }
         CacheBucket::PnpmStore => {
+            if let Some(pnpm_home) = std::env::var_os("PNPM_HOME")
+                && !pnpm_home.is_empty()
+            {
+                return Some(PathBuf::from(pnpm_home).join("store"));
+            }
             if cfg!(target_os = "macos") {
-                home.map(|h| h.join("Library/pnpm/store"))
-            } else if cfg!(windows) {
-                dirs::data_local_dir().map(|d| d.join("pnpm/store"))
+                let h = home?;
+                let library = h.join("Library/pnpm/store");
+                let xdg = h.join(".local/share/pnpm/store");
+                if library.exists() {
+                    Some(library)
+                } else if xdg.exists() {
+                    Some(xdg)
+                } else {
+                    Some(library)
+                }
             } else {
                 dirs::data_local_dir().map(|d| d.join("pnpm/store"))
             }
@@ -110,6 +133,14 @@ pub fn resolve_bucket_path(
             } else {
                 cache_dir.map(|d| d.join("yarn"))
             }
+        }
+        CacheBucket::BunCache => {
+            if let Some(env_bun) = std::env::var_os("BUN_INSTALL_CACHE_DIR")
+                && !env_bun.is_empty()
+            {
+                return Some(PathBuf::from(env_bun));
+            }
+            home.map(|h| h.join(".bun/install/cache"))
         }
         CacheBucket::PipCache => cache_dir.map(|d| d.join("pip")),
         CacheBucket::UvCache => {
@@ -154,7 +185,63 @@ pub fn resolve_bucket_path(
                 None
             }
         }
+        CacheBucket::SwiftPmCache => {
+            if cfg!(target_os = "macos") {
+                home.map(|h| h.join("Library/Caches/org.swift.swiftpm"))
+            } else if cfg!(unix) {
+                cache_dir.map(|d| d.join("swiftpm"))
+            } else {
+                None
+            }
+        }
+        CacheBucket::CocoaPodsCache => {
+            if cfg!(target_os = "macos") {
+                home.map(|h| h.join("Library/Caches/CocoaPods"))
+            } else {
+                None
+            }
+        }
+        CacheBucket::PubCache => {
+            if let Some(env_pub) = std::env::var_os("PUB_CACHE")
+                && !env_pub.is_empty()
+            {
+                return Some(PathBuf::from(env_pub));
+            }
+            if cfg!(windows) {
+                dirs::data_local_dir().map(|d| d.join("Pub/Cache"))
+            } else {
+                home.map(|h| h.join(".pub-cache"))
+            }
+        }
+        CacheBucket::HomebrewCache => {
+            if let Some(env_brew) = std::env::var_os("HOMEBREW_CACHE")
+                && !env_brew.is_empty()
+            {
+                return Some(PathBuf::from(env_brew));
+            }
+            if cfg!(target_os = "macos") {
+                home.map(|h| h.join("Library/Caches/Homebrew"))
+            } else if cfg!(unix) {
+                cache_dir.map(|d| d.join("Homebrew"))
+            } else {
+                None
+            }
+        }
     }
+}
+
+fn is_safe_custom_cache_dir(path: &Path, home: Option<&Path>) -> bool {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if canon.parent().is_none() {
+        return false;
+    }
+    if let Some(h) = home {
+        let canon_home = fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf());
+        if canon == canon_home {
+            return false;
+        }
+    }
+    true
 }
 
 /// Scans global developer cache buckets across supported ecosystems in parallel.
@@ -303,10 +390,13 @@ pub fn clean_caches(
             }
 
             let expected = resolve_bucket_path(info.bucket, cargo_home, home.as_deref());
-            let is_valid = expected.as_deref() == Some(info.path.as_path())
+            let mut is_valid = expected.as_deref() == Some(info.path.as_path())
                 && fs::symlink_metadata(&info.path)
                     .map(|m| m.file_type().is_dir())
                     .unwrap_or(false);
+            if is_valid && info.bucket == CacheBucket::CargoTargetDir {
+                is_valid = is_safe_custom_cache_dir(&info.path, home.as_deref());
+            }
 
             if !is_valid {
                 return CacheCleanItemResult {
@@ -394,7 +484,7 @@ mod tests {
         fs::write(home.join("registry/src/index/lib.rs"), vec![0u8; 600]).unwrap();
 
         let scan = scan_caches(Some(home), &[], &[Ecosystem::Rust]).unwrap();
-        assert_eq!(scan.buckets.len(), 4);
+        assert!(scan.buckets.len() >= 4);
         assert_eq!(scan.total_size_bytes, 1000);
 
         let only_cache = scan_caches(

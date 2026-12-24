@@ -13,32 +13,33 @@
 
 ## 支持的语言生态
 
-| 生态 | 项目标识文件 | 可清理产物目录 | 全局缓存 (`xclean cache`) |
-| --- | --- | --- | --- |
-| **Rust** | `Cargo.toml` | `target`（支持自定义 `build.target-dir`） | `cargo/registry-cache`, `cargo/registry-src`, `cargo/git-checkouts`, `cargo/git-db` |
-| **Node / Web** | `package.json` | `node_modules`, `.next`, `.nuxt`, `.turbo`, `.svelte-kit`, `.parcel-cache`, `.astro`, `.vite`, `.angular` | `npm-cache`, `pnpm-store`, `yarn-cache` |
-| **Python** | `pyproject.toml`, `setup.py`, `setup.cfg`, `requirements.txt`, `Pipfile`, `poetry.lock`, `uv.lock` | `.venv`, `venv`（需含 `pyvenv.cfg` 或 `python` 可执行文件）, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox` | `pip-cache`, `uv-cache` |
-| **Java / Kotlin** | `pom.xml`, `build.gradle`, `build.gradle.kts`, `settings.gradle*` | `target`（Maven）, `build`, `.gradle`（Gradle） | `gradle-cache`, `maven-repo` |
-| **Swift / Xcode** | `Package.swift`, `Podfile`, `*.xcodeproj`, `*.xcworkspace` | `.build`, `.swiftpm`, `Pods` | `xcode-derived-data` |
-| **C / C++** | `CMakeLists.txt` | `build`（需含 `CMakeCache.txt`）, `cmake-build-*` | — |
-| **Zig** | `build.zig` | `zig-out`, `.zig-cache`, `zig-cache` | — |
-| **Flutter / Dart** | `pubspec.yaml` | `build`, `.dart_tool` | — |
-| **.NET** | `*.csproj`, `*.fsproj`, `*.vbproj` | `obj`, `bin`（需存在 `obj/` 或 `bin/Debug` / `bin/Release`） | — |
-| **Go** | — | — | `go-build-cache`, `go-mod-cache`（自动处理只读权限） |
+| 生态 | 项目标识文件 | 纯构建产物 (`--kind build`) | 依赖目录 (`--kind deps`) | 全局缓存 (`xclean cache`) |
+| --- | --- | --- | --- | --- |
+| **Rust** | `Cargo.toml` | `target`（支持自定义 `build.target-dir`） | — | `cargo/registry-cache`, `cargo/registry-src`, `cargo/git-checkouts`, `cargo/git-db`, `cargo/target-dir` |
+| **Node / Web** | `package.json` | `.next`, `.nuxt`, `.turbo`, `.svelte-kit`, `.parcel-cache`, `.astro`, `.vite`, `.angular`, `.nx`, `.cache`, `.expo`, `coverage`, `.webpack`, `.rollup.cache`, `.docusaurus`, `storybook-static` | `node_modules` | `npm-cache`, `pnpm-store`, `yarn-cache`, `bun-cache` |
+| **Python** | `pyproject.toml`, `setup.py`, `setup.cfg`, `requirements.txt`, `Pipfile`, `poetry.lock`, `uv.lock` | `__pycache__`（项目内递归收集）, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox` | `.venv`, `venv`（需含 `pyvenv.cfg` 或 `python` 可执行文件） | `pip-cache`, `uv-cache` |
+| **Java / Kotlin / Android** | `pom.xml`, `build.gradle`, `build.gradle.kts`, `settings.gradle*` | `target`（Maven）, `.gradle`, `.cxx`（NDK）, `build`（需含 Gradle/Android 特征目录） | — | `gradle-cache`, `maven-repo` |
+| **Swift / Xcode** | `Package.swift`, `Podfile`, `*.xcodeproj`, `*.xcworkspace` | `.build`（刻意跳过 `.swiftpm` 以保护 Xcode scheme 配置） | `Pods` | `xcode-derived-data`, `swiftpm-cache`, `cocoapods-cache` |
+| **C / C++** | `CMakeLists.txt` | 任意含 `CMakeCache.txt` 的直接子目录，或 `cmake-build-*` | — | — |
+| **Zig** | `build.zig` | `zig-out`, `.zig-cache`, `zig-cache` | — | — |
+| **Flutter / Dart** | `pubspec.yaml` | `.dart_tool`, `build`（需存在 `.dart_tool` 或 Flutter 构建产物） | — | `pub-cache` |
+| **.NET** | `*.csproj`, `*.fsproj`, `*.vbproj` | `obj`, `bin`（需存在 `obj/` 或 `bin/Debug` / `bin/Release`） | — | — |
+| **Go** | — | — | — | `go-build-cache`, `go-mod-cache`（自动处理只读权限） |
+| **System** | — | — | — | `homebrew-cache` |
 
 ## 核心特性
 
-- **极简动态 TUI + 智能 CLI 双模式**：秒开界面，内置类 Mole 的交互动画（雷达状态点、扫描扫光条、缓动滚动数字、勾选高亮反馈、实时清理项目流、完成闪光提示），并将 `Projects` 与 `Caches` 集成到同一界面（`Tab` 一键切换，`l` 循环筛选语言）。传入 `-y`、`--dry-run`、`--json`、`--quiet`、`--no-tui` 或处于管道时自动切换为表格 CLI 模式。
-- **默认扫描用户主目录 + 当前目录**：不传参数直接运行 `xclean` 即扫描 `~` 与当前目录 `.`（若当前目录就是 `~` 则自动去重），默认覆盖所有主流语言生态，并自动跳过系统与媒体目录（`Library`、`Applications`、`Movies`、`Music`、`Pictures`、`Downloads`、`AppData` 等）。
-- **多语言 Monorepo 支持**：同一目录同时包含 `Cargo.toml` 与 `package.json` 时会分别识别为 `[rust]` 和 `[node]` 两个独立条目；隐藏产物目录（`.venv`、`.next`、`.build`、`.gradle`、`.dart_tool`）无需 `--include-hidden` 即可发现。
+- **极简动态 TUI + 智能 CLI 双模式**：秒开界面，内置类 Mole 的交互动画（雷达状态点、扫描扫光条、缓动滚动数字、勾选高亮反馈、实时清理项目流、完成闪光提示），并将 `Projects` 与 `Caches` 集成到同一界面（`Tab` 切换，`l` 循环筛选语言，`c` 切换 `all`/`build`/`deps`）。传入 `-y`、`--dry-run`、`--json`、`--quiet`、`--no-tui` 或处于管道时自动切换为表格 CLI 模式。
+- **构建产物与依赖目录分离**：Node 和 Python 项目将纯构建缓存（`--kind build`）与下载依赖（`--kind deps`，标记 `[deps]`）拆开展示，可以放心只清 `.next` / `__pycache__`，保留 `node_modules` / `.venv`。
+- **默认扫描用户主目录 + 当前目录**：不传参数直接运行 `xclean` 即扫描 `~` 与当前目录 `.`（若当前目录就是 `~` 则自动去重），自动跳过系统与媒体目录。
+- **多语言 Monorepo 支持**：同一目录同时包含 `Cargo.toml` 与 `package.json` 时会分别识别；隐藏产物目录（`.venv`、`.next`、`.build`、`.gradle`、`.cxx`、`.dart_tool`）无需 `--include-hidden` 即可发现。
 - **安全防误删**：
   - 严格校验项目标识文件与真实目录属性，**绝不跟随或删除符号链接**。
-  - 拒绝清理模糊目录（无 `pyvenv.cfg` 的 `venv`、无 `CMakeCache.txt` 的 `build/`、无标识的 `target/`）。
-  - 自动检测 Rust `.cargo-lock` 文件锁，**默认跳过正在编译中的 Cargo 项目**（`--include-locked` 可显式覆盖）。
+  - **绝不清理 `.swiftpm`**（避免误删提交到 Git 的 Xcode scheme 配置）。
+  - 拒绝清理模糊目录（无 `pyvenv.cfg` 的 `venv`、无特征目录的 Gradle/Flutter `build/`、无 `CMakeCache.txt` 的 CMake 目录、无标识的 `target/`）。
+  - 自动检测 Rust `.cargo-lock` 文件锁以及当前终端激活的 Python `$VIRTUAL_ENV`，**默认跳过正在使用的项目/虚拟环境**（`--include-locked` 可显式覆盖）。
   - 支持 `--trash` 移入系统废纸篓/回收站，并在删除前对每个路径做二次校验。
-- **精准灵活**：
-  - 支持 `--lang` 按生态筛选，`--min-size`、`--older-than`、`--keep-recent`、`--exclude`、`protected` 保护列表。
-  - Unix 下自动对硬链接去重；Rust 项目支持 `debug` / `release` / `doc` / `incremental` 分量统计与 `--profile` 定向清理。
+- **20 个全局缓存桶**：自动识别 `CARGO_HOME`、`CARGO_TARGET_DIR`、`PNPM_HOME`、`BUN_INSTALL_CACHE_DIR`、`UV_CACHE_DIR`、`GOCACHE`、`GOMODCACHE`、`GOPATH`、`PUB_CACHE`、`HOMEBREW_CACHE` 等环境变量。
 - **工程化完备**：支持 `Ctrl+C` 优雅中断（退出码 `130`）、5 种 Shell 自动补全、结构化 JSON 输出。
 
 ## 安装
@@ -78,6 +79,9 @@ xclean
 # 仅扫描当前工作目录
 xclean .
 
+# 只清理纯构建产物（保留 node_modules、.venv、Pods）
+xclean --kind build --dry-run ~/workspace
+
 # 按语言筛选预览
 xclean --lang rust,node --dry-run ~/workspace
 xclean -l python,cpp ~/workspace
@@ -104,7 +108,8 @@ xclean --dry-run --json ~/workspace
 | `Tab` / `1` / `2` | 切换 `Projects` 与 `Caches` 标签页 |
 | `↑` / `↓` 或 `j` / `k` | 上下移动光标（支持 `PageUp` / `PageDown`） |
 | `l` | 在已发现的语言生态间循环筛选（`Projects` 页） |
-| `Space` | 勾选 / 取消当前项目（锁定 Rust 项目不可选） |
+| `c` | 循环筛选类型（`all` → `build` → `deps`） |
+| `Space` | 勾选 / 取消当前项目（锁定 Rust 项目或激活中的 `$VIRTUAL_ENV` 不可选） |
 | `a` | 智能全选 / 取消全选当前可见可选项 |
 | `n` | 清空勾选 |
 | `o` | 一键勾选超过 7 天未修改的可见项目 |
@@ -129,6 +134,7 @@ xclean config show   # 查看当前生效配置
 ```toml
 default_paths = ["~/workspace", "~/projects"]
 default_langs = ["rust", "node", "python"]   # 留空 = 全部支持生态
+default_kind = "build"                       # "all" | "build" | "deps"
 trash = true
 min_size = "100MB"
 older_than_days = 7
@@ -159,7 +165,8 @@ xclean completions fish > ~/.config/fish/completions/xclean.fish
 | 参数 | 说明 |
 | --- | --- |
 | `[PATHS]...` | 要扫描的根目录或直接指定的产物路径；未指定且未配置 `default_paths` 时默认扫描 `~` 与 `.` |
-| `-l, --lang <ECOSYSTEM>` | 仅扫描/清理指定生态（逗号分隔或可重复：`rust`、`node`、`python`、`java`、`swift`、`cpp`、`zig`、`flutter`、`dotnet`、`go`） |
+| `-l, --lang <ECOSYSTEM>` | 仅扫描/清理指定生态（逗号分隔或可重复：`rust`、`node`、`python`、`java`、`swift`、`cpp`、`zig`、`flutter`、`dotnet`、`go`、`sys`） |
+| `--kind <KIND>` | 按产物类型过滤：`all` / `build` / `deps` |
 | `-i, --interactive` | 强制进入全屏 TUI（要求 TTY） |
 | `--no-tui` | 强制使用经典 CLI 模式 |
 | `-y, --yes` | 跳过确认提示直接执行 |
@@ -172,7 +179,7 @@ xclean completions fish > ~/.config/fish/completions/xclean.fish
 | `-k, --keep-recent <N>` | 始终保留最近修改的 `N` 个项目 |
 | `-e, --exclude <PATTERN>` | 排除目录名或 `*` 通配符（可重复） |
 | `--include-hidden` | 遍历隐藏目录（仍跳过 `.git`/`.hg`/`.svn`） |
-| `--include-locked` | 允许清理被 Cargo `.cargo-lock` 锁定的目录 |
+| `--include-locked` | 允许清理被 Cargo `.cargo-lock` 锁定的目录或当前激活的 Python `$VIRTUAL_ENV` |
 | `--sort <FIELD>` | 排序：`size` / `age` / `name` / `files` |
 | `-j, --jobs <N>` | 并行工作线程数（>= 1） |
 | `-q, --quiet` | 仅输出错误与精简结果 |

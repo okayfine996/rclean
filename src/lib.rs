@@ -368,6 +368,7 @@ fn handle_clean<R: BufRead, W: Write, E: Write>(
     let scan_config = ScanConfig {
         roots: settings.paths.clone(),
         ecosystems: settings.ecosystems.clone(),
+        kind: settings.kind,
         max_depth: settings.max_depth,
         min_size: settings.min_size,
         older_than_days: settings.older_than_days,

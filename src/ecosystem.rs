@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
@@ -5,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 use serde::Serialize;
+use walkdir::WalkDir;
 
 /// Supported programming language ecosystems for artifact discovery and global caches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, ValueEnum, Serialize)]
@@ -20,11 +22,12 @@ pub enum Ecosystem {
     Flutter,
     Dotnet,
     Go,
+    System,
 }
 
 impl Ecosystem {
     /// All supported ecosystems in display order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Rust,
         Self::Node,
         Self::Python,
@@ -35,6 +38,7 @@ impl Ecosystem {
         Self::Flutter,
         Self::Dotnet,
         Self::Go,
+        Self::System,
     ];
 
     /// Short lowercase identifier used in tables, badges, and JSON reports.
@@ -50,10 +54,11 @@ impl Ecosystem {
             Self::Flutter => "flutter",
             Self::Dotnet => "dotnet",
             Self::Go => "go",
+            Self::System => "sys",
         }
     }
 
-    /// Parses an ecosystem name (with common aliases like `js`, `ts`, `py`, `c`, `c++`, `dart`, `cs`).
+    /// Parses an ecosystem name (with common aliases like `js`, `ts`, `py`, `c`, `c++`, `dart`, `cs`, `brew`).
     pub fn parse_str(input: &str) -> Result<Self, String> {
         match input.trim().to_ascii_lowercase().as_str() {
             "rust" | "rs" | "cargo" => Ok(Self::Rust),
@@ -66,8 +71,9 @@ impl Ecosystem {
             "flutter" | "dart" => Ok(Self::Flutter),
             "dotnet" | ".net" | "csharp" | "cs" | "fsharp" => Ok(Self::Dotnet),
             "go" | "golang" => Ok(Self::Go),
+            "sys" | "system" | "homebrew" | "brew" => Ok(Self::System),
             other => Err(format!(
-                "unknown ecosystem '{other}' (expected rust, node, python, java, swift, cpp, zig, flutter, dotnet, or go)"
+                "unknown ecosystem '{other}' (expected rust, node, python, java, swift, cpp, zig, flutter, dotnet, go, or sys)"
             )),
         }
     }
@@ -79,17 +85,40 @@ impl fmt::Display for Ecosystem {
     }
 }
 
-/// Verified build/dependency artifacts detected for one `(project_path, ecosystem)` pair.
+/// Classification separating pure rebuildable outputs from downloaded dependencies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ArtifactKind {
+    Build,
+    Deps,
+}
+
+impl ArtifactKind {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Deps => "deps",
+        }
+    }
+}
+
+impl fmt::Display for ArtifactKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.short_label())
+    }
+}
+
+/// Verified build/dependency artifacts detected for one `(project_path, ecosystem, kind)` tuple.
 #[derive(Debug, Clone)]
 pub struct DetectedProject {
     pub ecosystem: Ecosystem,
+    pub kind: ArtifactKind,
     pub project_path: PathBuf,
     pub artifact_paths: Vec<PathBuf>,
     pub is_custom_target_dir: bool,
 }
 
-const NODE_ARTIFACTS: &[&str] = &[
-    "node_modules",
+const NODE_BUILD_ARTIFACTS: &[&str] = &[
     ".next",
     ".nuxt",
     ".turbo",
@@ -98,7 +127,17 @@ const NODE_ARTIFACTS: &[&str] = &[
     ".astro",
     ".vite",
     ".angular",
+    ".nx",
+    ".cache",
+    ".expo",
+    "coverage",
+    ".webpack",
+    ".rollup.cache",
+    ".docusaurus",
+    "storybook-static",
 ];
+
+const NODE_DEPS_ARTIFACTS: &[&str] = &["node_modules"];
 
 const PYTHON_MARKERS: &[&str] = &[
     "pyproject.toml",
@@ -110,9 +149,7 @@ const PYTHON_MARKERS: &[&str] = &[
     "uv.lock",
 ];
 
-const PYTHON_ARTIFACTS: &[&str] = &[
-    ".venv",
-    "venv",
+const PYTHON_BUILD_ROOT_ARTIFACTS: &[&str] = &[
     "__pycache__",
     ".pytest_cache",
     ".mypy_cache",
@@ -120,11 +157,59 @@ const PYTHON_ARTIFACTS: &[&str] = &[
     ".tox",
 ];
 
+const PYTHON_DEPS_ARTIFACTS: &[&str] = &[".venv", "venv"];
+
+const PYTHON_PYCACHE_SKIP_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    "venv",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+];
+
 const GRADLE_MARKERS: &[&str] = &[
     "build.gradle",
     "build.gradle.kts",
     "settings.gradle",
     "settings.gradle.kts",
+];
+
+const GRADLE_BUILD_INDICATORS: &[&str] = &[
+    "classes",
+    "libs",
+    "tmp",
+    "outputs",
+    "intermediates",
+    "generated",
+    "reports",
+    "test-results",
+    "resources",
+    "kotlin",
+    "distributions",
+    "publications",
+    "docs",
+    "jacoco",
+    "resolvedMainClassName",
+    "dependency-cache",
+];
+
+const FLUTTER_BUILD_INDICATORS: &[&str] = &[
+    "app",
+    "ios",
+    "macos",
+    "linux",
+    "windows",
+    "web",
+    "host",
+    "flutter_assets",
+    "native_assets",
+    "unit_test_assets",
+    "reports",
+    "cache.dill.track.dill",
 ];
 
 /// Returns `true` if `path` exists and is a real directory (not a symlink).
@@ -165,7 +250,14 @@ pub fn read_custom_rust_target_dir(project_path: &Path) -> Option<PathBuf> {
 ///
 /// A polyglot repository (for example a Tauri project with both `Cargo.toml` and
 /// `package.json`) produces one [`DetectedProject`] per matching ecosystem.
+///
+/// Never treats the user's home directory or a filesystem root as a project directory
+/// (so a stray `~/package.json` can never expose `~/.cache` or `~/.expo` to deletion).
 pub fn detect_projects_in_dir(dir: &Path) -> Vec<DetectedProject> {
+    if !is_safe_project_dir(dir, dirs::home_dir().as_deref()) {
+        return Vec::new();
+    }
+
     let mut found = Vec::new();
 
     // Rust (standard `target/` and optional custom `.cargo/config(.toml)` `build.target-dir`).
@@ -182,6 +274,7 @@ pub fn detect_projects_in_dir(dir: &Path) -> Vec<DetectedProject> {
         if !standard.is_empty() {
             found.push(DetectedProject {
                 ecosystem: Ecosystem::Rust,
+                kind: ArtifactKind::Build,
                 project_path: dir.to_path_buf(),
                 artifact_paths: standard,
                 is_custom_target_dir: false,
@@ -196,6 +289,7 @@ pub fn detect_projects_in_dir(dir: &Path) -> Vec<DetectedProject> {
             if canon_std_target.as_ref() != Some(&canon_custom) {
                 found.push(DetectedProject {
                     ecosystem: Ecosystem::Rust,
+                    kind: ArtifactKind::Build,
                     project_path: dir.to_path_buf(),
                     artifact_paths: vec![custom_target],
                     is_custom_target_dir: true,
@@ -204,43 +298,67 @@ pub fn detect_projects_in_dir(dir: &Path) -> Vec<DetectedProject> {
         }
     }
 
-    // Node / Frontend.
+    // Node / Frontend (split build caches vs downloaded node_modules).
     if dir.join("package.json").is_file() {
-        let artifacts = collect_real_subdirs(dir, NODE_ARTIFACTS);
-        if !artifacts.is_empty() {
+        let build_artifacts = collect_real_subdirs(dir, NODE_BUILD_ARTIFACTS);
+        if !build_artifacts.is_empty() {
             found.push(DetectedProject {
                 ecosystem: Ecosystem::Node,
+                kind: ArtifactKind::Build,
                 project_path: dir.to_path_buf(),
-                artifact_paths: artifacts,
+                artifact_paths: build_artifacts,
+                is_custom_target_dir: false,
+            });
+        }
+        let deps_artifacts = collect_real_subdirs(dir, NODE_DEPS_ARTIFACTS);
+        if !deps_artifacts.is_empty() {
+            found.push(DetectedProject {
+                ecosystem: Ecosystem::Node,
+                kind: ArtifactKind::Deps,
+                project_path: dir.to_path_buf(),
+                artifact_paths: deps_artifacts,
                 is_custom_target_dir: false,
             });
         }
     }
 
-    // Python.
+    // Python (split build caches incl. recursive __pycache__ vs virtualenvs).
     if has_any_file(dir, PYTHON_MARKERS) {
-        let mut artifacts = Vec::new();
-        for name in PYTHON_ARTIFACTS {
-            let path = dir.join(name);
-            if !is_real_dir(&path) {
-                continue;
+        let mut build_artifacts = collect_real_subdirs(dir, PYTHON_BUILD_ROOT_ARTIFACTS);
+        for nested in collect_nested_pycache(dir) {
+            if !build_artifacts.contains(&nested) {
+                build_artifacts.push(nested);
             }
-            if (*name == ".venv" || *name == "venv") && !looks_like_python_venv(&path) {
-                continue;
-            }
-            artifacts.push(path);
         }
-        if !artifacts.is_empty() {
+        if !build_artifacts.is_empty() {
             found.push(DetectedProject {
                 ecosystem: Ecosystem::Python,
+                kind: ArtifactKind::Build,
                 project_path: dir.to_path_buf(),
-                artifact_paths: artifacts,
+                artifact_paths: build_artifacts,
+                is_custom_target_dir: false,
+            });
+        }
+
+        let mut deps_artifacts = Vec::new();
+        for name in PYTHON_DEPS_ARTIFACTS {
+            let path = dir.join(name);
+            if is_real_dir(&path) && looks_like_python_venv(&path) {
+                deps_artifacts.push(path);
+            }
+        }
+        if !deps_artifacts.is_empty() {
+            found.push(DetectedProject {
+                ecosystem: Ecosystem::Python,
+                kind: ArtifactKind::Deps,
+                project_path: dir.to_path_buf(),
+                artifact_paths: deps_artifacts,
                 is_custom_target_dir: false,
             });
         }
     }
 
-    // Java / Kotlin (Maven & Gradle).
+    // Java / Kotlin / Android (Maven, Gradle & NDK .cxx).
     {
         let mut artifacts = Vec::new();
         if dir.join("pom.xml").is_file() {
@@ -250,16 +368,24 @@ pub fn detect_projects_in_dir(dir: &Path) -> Vec<DetectedProject> {
             }
         }
         if has_any_file(dir, GRADLE_MARKERS) {
-            for name in ["build", ".gradle"] {
+            for name in [".gradle", ".cxx"] {
                 let path = dir.join(name);
                 if is_real_dir(&path) && !artifacts.contains(&path) {
                     artifacts.push(path);
                 }
             }
+            let build = dir.join("build");
+            if is_real_dir(&build)
+                && looks_like_gradle_build_dir(&build)
+                && !artifacts.contains(&build)
+            {
+                artifacts.push(build);
+            }
         }
         if !artifacts.is_empty() {
             found.push(DetectedProject {
                 ecosystem: Ecosystem::Java,
+                kind: ArtifactKind::Build,
                 project_path: dir.to_path_buf(),
                 artifact_paths: artifacts,
                 is_custom_target_dir: false,
@@ -267,50 +393,52 @@ pub fn detect_projects_in_dir(dir: &Path) -> Vec<DetectedProject> {
         }
     }
 
-    // Swift / CocoaPods.
+    // Swift / CocoaPods (intentionally skips `.swiftpm` to preserve committed Xcode schemes).
     {
-        let mut artifacts = Vec::new();
         if dir.join("Package.swift").is_file() {
-            for name in [".build", ".swiftpm"] {
-                let path = dir.join(name);
-                if is_real_dir(&path) {
-                    artifacts.push(path);
-                }
+            let build = dir.join(".build");
+            if is_real_dir(&build) {
+                found.push(DetectedProject {
+                    ecosystem: Ecosystem::Swift,
+                    kind: ArtifactKind::Build,
+                    project_path: dir.to_path_buf(),
+                    artifact_paths: vec![build],
+                    is_custom_target_dir: false,
+                });
             }
         }
         if dir.join("Podfile").is_file() || has_xcode_project_entry(dir) {
             let pods = dir.join("Pods");
-            if is_real_dir(&pods) && !artifacts.contains(&pods) {
-                artifacts.push(pods);
+            if is_real_dir(&pods) {
+                found.push(DetectedProject {
+                    ecosystem: Ecosystem::Swift,
+                    kind: ArtifactKind::Deps,
+                    project_path: dir.to_path_buf(),
+                    artifact_paths: vec![pods],
+                    is_custom_target_dir: false,
+                });
             }
-        }
-        if !artifacts.is_empty() {
-            found.push(DetectedProject {
-                ecosystem: Ecosystem::Swift,
-                project_path: dir.to_path_buf(),
-                artifact_paths: artifacts,
-                is_custom_target_dir: false,
-            });
         }
     }
 
-    // C / C++ (CMake).
+    // C / C++ (CMake: any direct child dir containing CMakeCache.txt or named cmake-build-*).
     if dir.join("CMakeLists.txt").is_file() {
         let mut artifacts = Vec::new();
-        let build = dir.join("build");
-        if is_real_dir(&build) && build.join("CMakeCache.txt").is_file() {
-            artifacts.push(build);
-        }
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                if let Some(s) = name.to_str()
-                    && s.starts_with("cmake-build-")
-                {
-                    let p = entry.path();
-                    if is_real_dir(&p) {
-                        artifacts.push(p);
-                    }
+                let Some(s) = name.to_str() else {
+                    continue;
+                };
+                if matches!(s, ".git" | ".hg" | ".svn") {
+                    continue;
+                }
+                let p = entry.path();
+                if !is_real_dir(&p) {
+                    continue;
+                }
+                if s.starts_with("cmake-build-") || p.join("CMakeCache.txt").is_file() {
+                    artifacts.push(p);
                 }
             }
         }
@@ -318,6 +446,7 @@ pub fn detect_projects_in_dir(dir: &Path) -> Vec<DetectedProject> {
         if !artifacts.is_empty() {
             found.push(DetectedProject {
                 ecosystem: Ecosystem::Cpp,
+                kind: ArtifactKind::Build,
                 project_path: dir.to_path_buf(),
                 artifact_paths: artifacts,
                 is_custom_target_dir: false,
@@ -331,6 +460,7 @@ pub fn detect_projects_in_dir(dir: &Path) -> Vec<DetectedProject> {
         if !artifacts.is_empty() {
             found.push(DetectedProject {
                 ecosystem: Ecosystem::Zig,
+                kind: ArtifactKind::Build,
                 project_path: dir.to_path_buf(),
                 artifact_paths: artifacts,
                 is_custom_target_dir: false,
@@ -340,10 +470,19 @@ pub fn detect_projects_in_dir(dir: &Path) -> Vec<DetectedProject> {
 
     // Flutter / Dart.
     if dir.join("pubspec.yaml").is_file() {
-        let artifacts = collect_real_subdirs(dir, &["build", ".dart_tool"]);
+        let mut artifacts = Vec::new();
+        let dart_tool = dir.join(".dart_tool");
+        if is_real_dir(&dart_tool) {
+            artifacts.push(dart_tool);
+        }
+        let build = dir.join("build");
+        if is_real_dir(&build) && looks_like_flutter_build_dir(&build, dir) {
+            artifacts.push(build);
+        }
         if !artifacts.is_empty() {
             found.push(DetectedProject {
                 ecosystem: Ecosystem::Flutter,
+                kind: ArtifactKind::Build,
                 project_path: dir.to_path_buf(),
                 artifact_paths: artifacts,
                 is_custom_target_dir: false,
@@ -368,6 +507,7 @@ pub fn detect_projects_in_dir(dir: &Path) -> Vec<DetectedProject> {
         if !artifacts.is_empty() {
             found.push(DetectedProject {
                 ecosystem: Ecosystem::Dotnet,
+                kind: ArtifactKind::Build,
                 project_path: dir.to_path_buf(),
                 artifact_paths: artifacts,
                 is_custom_target_dir: false,
@@ -385,7 +525,9 @@ pub fn is_valid_artifact_path(
     artifact_path: &Path,
     is_custom: bool,
 ) -> bool {
-    if !is_real_dir(artifact_path) {
+    if !is_real_dir(artifact_path)
+        || !is_safe_project_dir(project_path, dirs::home_dir().as_deref())
+    {
         return false;
     }
 
@@ -398,6 +540,19 @@ pub fn is_valid_artifact_path(
         return false;
     };
 
+    if ecosystem == Ecosystem::Python && name == "__pycache__" {
+        if !has_any_file(project_path, PYTHON_MARKERS) {
+            return false;
+        }
+        let (Ok(canon_artifact), Ok(canon_project)) = (
+            fs::canonicalize(artifact_path),
+            fs::canonicalize(project_path),
+        ) else {
+            return false;
+        };
+        return canon_artifact.starts_with(&canon_project) && canon_artifact != canon_project;
+    }
+
     if !is_direct_child(artifact_path, project_path) {
         return false;
     }
@@ -405,41 +560,46 @@ pub fn is_valid_artifact_path(
     match ecosystem {
         Ecosystem::Rust => name == "target" && project_path.join("Cargo.toml").is_file(),
         Ecosystem::Node => {
-            NODE_ARTIFACTS.contains(&name) && project_path.join("package.json").is_file()
+            (NODE_BUILD_ARTIFACTS.contains(&name) || NODE_DEPS_ARTIFACTS.contains(&name))
+                && project_path.join("package.json").is_file()
         }
         Ecosystem::Python => {
-            if !has_any_file(project_path, PYTHON_MARKERS) || !PYTHON_ARTIFACTS.contains(&name) {
+            if !has_any_file(project_path, PYTHON_MARKERS) {
                 return false;
             }
-            if name == ".venv" || name == "venv" {
+            if PYTHON_DEPS_ARTIFACTS.contains(&name) {
                 looks_like_python_venv(artifact_path)
             } else {
-                true
+                PYTHON_BUILD_ROOT_ARTIFACTS.contains(&name)
             }
         }
         Ecosystem::Java => {
             (name == "target" && project_path.join("pom.xml").is_file())
-                || ((name == "build" || name == ".gradle")
-                    && has_any_file(project_path, GRADLE_MARKERS))
+                || (has_any_file(project_path, GRADLE_MARKERS)
+                    && (matches!(name, ".gradle" | ".cxx")
+                        || (name == "build" && looks_like_gradle_build_dir(artifact_path))))
         }
         Ecosystem::Swift => {
-            ((name == ".build" || name == ".swiftpm")
-                && project_path.join("Package.swift").is_file())
+            (name == ".build" && project_path.join("Package.swift").is_file())
                 || (name == "Pods"
                     && (project_path.join("Podfile").is_file()
                         || has_xcode_project_entry(project_path)))
         }
         Ecosystem::Cpp => {
             project_path.join("CMakeLists.txt").is_file()
-                && ((name == "build" && artifact_path.join("CMakeCache.txt").is_file())
-                    || name.starts_with("cmake-build-"))
+                && !matches!(name, ".git" | ".hg" | ".svn")
+                && (name.starts_with("cmake-build-")
+                    || artifact_path.join("CMakeCache.txt").is_file())
         }
         Ecosystem::Zig => {
             project_path.join("build.zig").is_file()
                 && matches!(name, "zig-out" | ".zig-cache" | "zig-cache")
         }
         Ecosystem::Flutter => {
-            project_path.join("pubspec.yaml").is_file() && matches!(name, "build" | ".dart_tool")
+            project_path.join("pubspec.yaml").is_file()
+                && (name == ".dart_tool"
+                    || (name == "build"
+                        && looks_like_flutter_build_dir(artifact_path, project_path)))
         }
         Ecosystem::Dotnet => {
             has_dotnet_project_file(project_path)
@@ -449,7 +609,7 @@ pub fn is_valid_artifact_path(
                             || is_real_dir(&artifact_path.join("Debug"))
                             || is_real_dir(&artifact_path.join("Release")))))
         }
-        Ecosystem::Go => false,
+        Ecosystem::Go | Ecosystem::System => false,
     }
 }
 
@@ -520,13 +680,47 @@ pub fn read_project_metadata(ecosystem: Ecosystem, project_path: &Path) -> (Stri
     }
 }
 
-/// Builds a compact comma-separated list of artifact directory names.
+/// Builds a compact comma-separated list of artifact directory names, grouping repeats.
 pub fn format_artifact_summary(paths: &[PathBuf]) -> String {
-    paths
-        .iter()
-        .filter_map(|p| p.file_name().and_then(OsStr::to_str))
+    let mut order: Vec<String> = Vec::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+
+    for p in paths {
+        if let Some(name) = p.file_name().and_then(OsStr::to_str) {
+            let entry = counts.entry(name.to_string()).or_insert_with(|| {
+                order.push(name.to_string());
+                0
+            });
+            *entry += 1;
+        }
+    }
+
+    order
+        .into_iter()
+        .map(|name| {
+            let n = counts.get(&name).copied().unwrap_or(1);
+            if n > 1 {
+                format!("{name} (x{n})")
+            } else {
+                name
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn is_safe_project_dir(dir: &Path, home: Option<&Path>) -> bool {
+    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if canon.parent().is_none() {
+        return false;
+    }
+    if let Some(h) = home {
+        let canon_home = fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf());
+        if canon == canon_home {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_valid_custom_target(target_path: &Path, project_path: &Path) -> bool {
@@ -586,6 +780,70 @@ fn collect_real_subdirs(dir: &Path, names: &[&str]) -> Vec<PathBuf> {
 
 fn has_any_file(dir: &Path, names: &[&str]) -> bool {
     names.iter().any(|name| dir.join(name).is_file())
+}
+
+fn collect_nested_pycache(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut it = WalkDir::new(root).follow_links(false).into_iter();
+
+    while let Some(Ok(entry)) = it.next() {
+        if !entry.file_type().is_dir() || entry.depth() == 0 {
+            continue;
+        }
+
+        let name = entry.file_name().to_string_lossy();
+        let path = entry.path();
+
+        if name == "__pycache__" {
+            found.push(path.to_path_buf());
+            it.skip_current_dir();
+            continue;
+        }
+
+        if PYTHON_PYCACHE_SKIP_DIRS.contains(&name.as_ref()) || has_any_file(path, PYTHON_MARKERS) {
+            it.skip_current_dir();
+        }
+    }
+
+    found.sort();
+    found
+}
+
+fn looks_like_gradle_build_dir(build_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(build_dir) else {
+        return false;
+    };
+    let mut empty = true;
+    for entry in entries.flatten() {
+        empty = false;
+        let name = entry.file_name();
+        if let Some(s) = name.to_str()
+            && GRADLE_BUILD_INDICATORS.contains(&s)
+        {
+            return true;
+        }
+    }
+    empty
+}
+
+fn looks_like_flutter_build_dir(build_dir: &Path, project_dir: &Path) -> bool {
+    if is_real_dir(&project_dir.join(".dart_tool")) {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(build_dir) else {
+        return false;
+    };
+    let mut empty = true;
+    for entry in entries.flatten() {
+        empty = false;
+        let name = entry.file_name();
+        if let Some(s) = name.to_str()
+            && FLUTTER_BUILD_INDICATORS.contains(&s)
+        {
+            return true;
+        }
+    }
+    empty
 }
 
 fn looks_like_python_venv(venv_dir: &Path) -> bool {
@@ -701,6 +959,7 @@ mod tests {
         assert_eq!(Ecosystem::parse_str("dart").unwrap(), Ecosystem::Flutter);
         assert_eq!(Ecosystem::parse_str("csharp").unwrap(), Ecosystem::Dotnet);
         assert_eq!(Ecosystem::parse_str("golang").unwrap(), Ecosystem::Go);
+        assert_eq!(Ecosystem::parse_str("brew").unwrap(), Ecosystem::System);
         assert!(Ecosystem::parse_str("unknown").is_err());
     }
 
@@ -708,61 +967,120 @@ mod tests {
     fn detects_all_supported_ecosystems_safely() {
         let tmp = TempDir::new().unwrap();
 
-        // Polyglot Rust + Node project.
+        // Polyglot Rust + Node project (Node splits build vs deps).
         let poly = tmp.path().join("tauri_app");
         fs::create_dir_all(poly.join("target")).unwrap();
         fs::create_dir_all(poly.join("node_modules")).unwrap();
         fs::create_dir_all(poly.join(".next")).unwrap();
+        fs::create_dir_all(poly.join(".expo")).unwrap();
         fs::write(poly.join("Cargo.toml"), "[package]\nname = \"tauri_app\"\n").unwrap();
         fs::write(poly.join("package.json"), r#"{"name":"tauri-web"}"#).unwrap();
 
         let poly_found = detect_projects_in_dir(&poly);
-        assert_eq!(poly_found.len(), 2);
-        assert!(poly_found.iter().any(|p| p.ecosystem == Ecosystem::Rust));
-        let node = poly_found
+        assert_eq!(poly_found.len(), 3);
+        assert!(
+            poly_found
+                .iter()
+                .any(|p| p.ecosystem == Ecosystem::Rust && p.kind == ArtifactKind::Build)
+        );
+        let node_build = poly_found
             .iter()
-            .find(|p| p.ecosystem == Ecosystem::Node)
+            .find(|p| p.ecosystem == Ecosystem::Node && p.kind == ArtifactKind::Build)
             .unwrap();
-        assert_eq!(node.artifact_paths.len(), 2);
+        assert_eq!(node_build.artifact_paths.len(), 2);
+        let node_deps = poly_found
+            .iter()
+            .find(|p| p.ecosystem == Ecosystem::Node && p.kind == ArtifactKind::Deps)
+            .unwrap();
+        assert_eq!(node_deps.artifact_paths.len(), 1);
 
-        // Python: real venv accepted, fake venv rejected.
+        // Python: real venv accepted (Deps), fake venv rejected, nested __pycache__ collected (Build),
+        // nested subproject with its own pyproject.toml skipped.
         let py = tmp.path().join("py_app");
         fs::create_dir_all(py.join(".venv")).unwrap();
         fs::create_dir_all(py.join("venv")).unwrap();
+        fs::create_dir_all(py.join("__pycache__")).unwrap();
+        fs::create_dir_all(py.join("src/pkg/__pycache__")).unwrap();
+        fs::create_dir_all(py.join("sub_pkg/__pycache__")).unwrap();
         fs::write(py.join(".venv/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
         fs::write(py.join("pyproject.toml"), "[project]\nname = \"py-demo\"\n").unwrap();
+        fs::write(
+            py.join("sub_pkg/pyproject.toml"),
+            "[project]\nname = \"sub\"\n",
+        )
+        .unwrap();
         let py_found = detect_projects_in_dir(&py);
-        assert_eq!(py_found.len(), 1);
-        assert_eq!(py_found[0].artifact_paths.len(), 1);
-        assert!(py_found[0].artifact_paths[0].ends_with(".venv"));
+        assert_eq!(py_found.len(), 2);
+        let py_deps = py_found
+            .iter()
+            .find(|p| p.kind == ArtifactKind::Deps)
+            .unwrap();
+        assert_eq!(py_deps.artifact_paths.len(), 1);
+        assert!(py_deps.artifact_paths[0].ends_with(".venv"));
+        let py_build = py_found
+            .iter()
+            .find(|p| p.kind == ArtifactKind::Build)
+            .unwrap();
+        assert_eq!(py_build.artifact_paths.len(), 2);
+        assert_eq!(
+            format_artifact_summary(&py_build.artifact_paths),
+            "__pycache__ (x2)"
+        );
+        for art in &py_build.artifact_paths {
+            assert!(is_valid_artifact_path(Ecosystem::Python, &py, art, false));
+        }
 
-        // CMake: build/ without CMakeCache.txt must be ignored.
+        // CMake: arbitrary direct subdir with CMakeCache.txt accepted; unmarked build/ or out/ rejected.
         let cpp = tmp.path().join("cpp_app");
         fs::create_dir_all(cpp.join("build")).unwrap();
+        fs::create_dir_all(cpp.join("out")).unwrap();
         fs::write(cpp.join("CMakeLists.txt"), "project(demo)").unwrap();
         assert!(detect_projects_in_dir(&cpp).is_empty());
         fs::write(
-            cpp.join("build/CMakeCache.txt"),
+            cpp.join("out/CMakeCache.txt"),
             "CMAKE_HOME_DIRECTORY:INTERNAL=.",
         )
         .unwrap();
-        assert_eq!(detect_projects_in_dir(&cpp).len(), 1);
+        let cpp_found = detect_projects_in_dir(&cpp);
+        assert_eq!(cpp_found.len(), 1);
+        assert!(cpp_found[0].artifact_paths[0].ends_with("out"));
+        assert!(is_valid_artifact_path(
+            Ecosystem::Cpp,
+            &cpp,
+            &cpp.join("out"),
+            false
+        ));
 
-        // Java Maven & Gradle.
+        // Java Maven & Gradle (build/ requires Gradle indicator; .cxx supported).
         let java = tmp.path().join("java_app");
         fs::create_dir_all(java.join("target")).unwrap();
         fs::create_dir_all(java.join("build")).unwrap();
+        fs::write(java.join("build/manual.txt"), "keep").unwrap();
+        fs::create_dir_all(java.join(".cxx")).unwrap();
         fs::write(java.join("pom.xml"), "<project/>").unwrap();
         fs::write(java.join("build.gradle.kts"), "").unwrap();
         let java_found = detect_projects_in_dir(&java);
         assert_eq!(java_found.len(), 1);
-        assert_eq!(java_found[0].artifact_paths.len(), 2);
+        assert_eq!(java_found[0].artifact_paths.len(), 2); // target + .cxx (non-Gradle build/ skipped)
+        fs::create_dir_all(java.join("build/classes")).unwrap();
+        let java_found2 = detect_projects_in_dir(&java);
+        assert_eq!(java_found2[0].artifact_paths.len(), 3);
 
-        // Swift SPM.
+        // Swift SPM: `.build` cleaned, `.swiftpm` strictly ignored!
         let swift = tmp.path().join("swift_app");
         fs::create_dir_all(swift.join(".build")).unwrap();
+        fs::create_dir_all(swift.join(".swiftpm/xcode/xcshareddata")).unwrap();
         fs::write(swift.join("Package.swift"), "// swift-tools-version:6.0").unwrap();
-        assert_eq!(detect_projects_in_dir(&swift).len(), 1);
+        let swift_found = detect_projects_in_dir(&swift);
+        assert_eq!(swift_found.len(), 1);
+        assert_eq!(swift_found[0].artifact_paths.len(), 1);
+        assert!(swift_found[0].artifact_paths[0].ends_with(".build"));
+        assert!(!is_valid_artifact_path(
+            Ecosystem::Swift,
+            &swift,
+            &swift.join(".swiftpm"),
+            false
+        ));
 
         // Zig.
         let zig = tmp.path().join("zig_app");
@@ -770,11 +1088,16 @@ mod tests {
         fs::write(zig.join("build.zig"), "").unwrap();
         assert_eq!(detect_projects_in_dir(&zig).len(), 1);
 
-        // Flutter.
+        // Flutter: manual build/ without .dart_tool or indicators ignored; .dart_tool accepted.
         let flutter = tmp.path().join("flutter_app");
-        fs::create_dir_all(flutter.join(".dart_tool")).unwrap();
+        fs::create_dir_all(flutter.join("build")).unwrap();
+        fs::write(flutter.join("build/notes.txt"), "keep").unwrap();
         fs::write(flutter.join("pubspec.yaml"), "name: my_flutter\n").unwrap();
-        assert_eq!(detect_projects_in_dir(&flutter).len(), 1);
+        assert!(detect_projects_in_dir(&flutter).is_empty());
+        fs::create_dir_all(flutter.join(".dart_tool")).unwrap();
+        let flutter_found = detect_projects_in_dir(&flutter);
+        assert_eq!(flutter_found.len(), 1);
+        assert_eq!(flutter_found[0].artifact_paths.len(), 2);
         assert_eq!(
             read_project_metadata(Ecosystem::Flutter, &flutter).0,
             "my_flutter"
@@ -788,6 +1111,37 @@ mod tests {
         let dn_found = detect_projects_in_dir(&dotnet);
         assert_eq!(dn_found.len(), 1);
         assert_eq!(dn_found[0].artifact_paths.len(), 2);
+    }
+
+    #[test]
+    fn refuses_home_and_fs_root_as_project_dir() {
+        let tmp = TempDir::new().unwrap();
+        let fake_home = tmp.path().join("home");
+        fs::create_dir_all(fake_home.join(".cache")).unwrap();
+        fs::write(fake_home.join("package.json"), r#"{"name":"home"}"#).unwrap();
+
+        assert!(!is_safe_project_dir(&fake_home, Some(&fake_home)));
+        assert!(is_safe_project_dir(
+            &fake_home.join("workspace/app"),
+            Some(&fake_home)
+        ));
+        if let Some(root) = fake_home.ancestors().last() {
+            assert!(!is_safe_project_dir(root, Some(&fake_home)));
+        }
+    }
+
+    #[test]
+    fn format_artifact_summary_groups_repeated_names() {
+        let paths = vec![
+            PathBuf::from("/p/__pycache__"),
+            PathBuf::from("/p/.pytest_cache"),
+            PathBuf::from("/p/src/__pycache__"),
+            PathBuf::from("/p/src/pkg/__pycache__"),
+        ];
+        assert_eq!(
+            format_artifact_summary(&paths),
+            "__pycache__ (x3), .pytest_cache"
+        );
     }
 
     #[cfg(unix)]

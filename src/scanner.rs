@@ -9,8 +9,8 @@ use rayon::prelude::*;
 use serde::Serialize;
 use walkdir::WalkDir;
 
-use crate::cli::{CleanProfile, SortField};
-use crate::ecosystem::{self, DetectedProject, Ecosystem};
+use crate::cli::{CleanProfile, KindFilter, SortField};
+use crate::ecosystem::{self, ArtifactKind, DetectedProject, Ecosystem};
 
 const ALWAYS_SKIP_DIRS: &[&str] = &[".git", ".hg", ".svn"];
 const ORPHAN_HEAVY_DIRS: &[&str] = &[
@@ -49,6 +49,8 @@ pub struct ScanConfig {
     pub roots: Vec<PathBuf>,
     /// Empty means scan all supported ecosystems.
     pub ecosystems: Vec<Ecosystem>,
+    /// Filter between pure build outputs and downloaded dependencies.
+    pub kind: KindFilter,
     pub max_depth: Option<usize>,
     pub min_size: Option<u64>,
     pub older_than_days: Option<u64>,
@@ -91,6 +93,7 @@ impl ProfileBreakdown {
 #[derive(Debug, Clone, Serialize)]
 pub struct TargetInfo {
     pub ecosystem: Ecosystem,
+    pub kind: ArtifactKind,
     /// Primary artifact path (first element of `artifact_paths`), used as a stable key.
     pub target_path: PathBuf,
     /// All artifact directories belonging to this `(project_path, ecosystem)` group.
@@ -168,6 +171,20 @@ pub fn is_target_locked(target_path: &Path) -> bool {
         Err(TryLockError::WouldBlock) => true,
         Err(TryLockError::Error(_)) => false,
     }
+}
+
+/// Returns `true` if `path` matches the currently activated Python `$VIRTUAL_ENV`.
+pub fn is_active_python_venv(path: &Path) -> bool {
+    let Some(env_venv) = std::env::var_os("VIRTUAL_ENV") else {
+        return false;
+    };
+    if env_venv.is_empty() {
+        return false;
+    }
+    let env_path = PathBuf::from(env_venv);
+    let canon_env = fs::canonicalize(&env_path).unwrap_or(env_path);
+    let canon_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canon_path == canon_env
 }
 
 /// Returns `true` if `entry_path` is a direct child of `home_dir` matching an
@@ -465,7 +482,7 @@ where
     F: Fn(ScanProgress) + Sync,
 {
     let mut warnings = Vec::new();
-    let mut seen_projects: HashSet<(Ecosystem, PathBuf, PathBuf)> = HashSet::new();
+    let mut seen_projects: HashSet<(Ecosystem, ArtifactKind, PathBuf, PathBuf)> = HashSet::new();
     let mut pruned_dirs: HashSet<PathBuf> = HashSet::new();
     let mut targets = Vec::new();
     let mut cancelled = false;
@@ -479,7 +496,7 @@ where
         }
 
         // Handle direct artifact directory passed as root (e.g. `xclean proj/target`).
-        if let Some(direct) = try_direct_artifact_root(root, &config.ecosystems) {
+        if let Some(direct) = try_direct_artifact_root(root, &config.ecosystems, config.kind) {
             record_detected(direct, &mut seen_projects, &mut pruned_dirs, &mut targets);
             continue;
         }
@@ -550,7 +567,9 @@ where
                     pruned_dirs.insert(key);
                 }
 
-                if ecosystem_allowed(project.ecosystem, &config.ecosystems) {
+                if ecosystem_allowed(project.ecosystem, &config.ecosystems)
+                    && config.kind.matches(project.kind)
+                {
                     record_detected(project, &mut seen_projects, &mut pruned_dirs, &mut targets);
                 }
             }
@@ -560,7 +579,11 @@ where
     (targets, warnings, cancelled)
 }
 
-fn try_direct_artifact_root(root: &Path, filter: &[Ecosystem]) -> Option<DetectedProject> {
+fn try_direct_artifact_root(
+    root: &Path,
+    filter: &[Ecosystem],
+    kind_filter: KindFilter,
+) -> Option<DetectedProject> {
     if !ecosystem::is_real_dir(root) {
         return None;
     }
@@ -569,7 +592,7 @@ fn try_direct_artifact_root(root: &Path, filter: &[Ecosystem]) -> Option<Detecte
     let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
 
     for project in ecosystem::detect_projects_in_dir(&parent) {
-        if !ecosystem_allowed(project.ecosystem, filter) {
+        if !ecosystem_allowed(project.ecosystem, filter) || !kind_filter.matches(project.kind) {
             continue;
         }
         let matched = project
@@ -579,6 +602,7 @@ fn try_direct_artifact_root(root: &Path, filter: &[Ecosystem]) -> Option<Detecte
         if matched.is_some() {
             return Some(DetectedProject {
                 ecosystem: project.ecosystem,
+                kind: project.kind,
                 project_path: project.project_path,
                 artifact_paths: vec![root.to_path_buf()],
                 is_custom_target_dir: project.is_custom_target_dir,
@@ -591,7 +615,7 @@ fn try_direct_artifact_root(root: &Path, filter: &[Ecosystem]) -> Option<Detecte
 
 fn record_detected(
     project: DetectedProject,
-    seen: &mut HashSet<(Ecosystem, PathBuf, PathBuf)>,
+    seen: &mut HashSet<(Ecosystem, ArtifactKind, PathBuf, PathBuf)>,
     pruned_dirs: &mut HashSet<PathBuf>,
     targets: &mut Vec<DetectedProject>,
 ) {
@@ -606,7 +630,7 @@ fn record_detected(
         pruned_dirs.insert(key);
     }
 
-    let dedup_key = (project.ecosystem, canon_proj, first_canon_art);
+    let dedup_key = (project.ecosystem, project.kind, canon_proj, first_canon_art);
     if seen.insert(dedup_key) {
         targets.push(project);
     }
@@ -733,8 +757,14 @@ fn inspect_target(
 
     let (project_name, is_workspace) =
         ecosystem::read_project_metadata(detected.ecosystem, &detected.project_path);
-    let is_locked = detected.ecosystem == Ecosystem::Rust
-        && detected.artifact_paths.iter().any(|p| is_target_locked(p));
+    let is_locked = (detected.ecosystem == Ecosystem::Rust
+        && detected.artifact_paths.iter().any(|p| is_target_locked(p)))
+        || (detected.ecosystem == Ecosystem::Python
+            && detected.kind == ArtifactKind::Deps
+            && detected
+                .artifact_paths
+                .iter()
+                .any(|p| is_active_python_venv(p)));
     let reclaimable_bytes = if detected.ecosystem == Ecosystem::Rust {
         breakdown.bytes_for(profile, size_bytes)
     } else if profile == CleanProfile::All {
@@ -746,6 +776,7 @@ fn inspect_target(
 
     let info = TargetInfo {
         ecosystem: detected.ecosystem,
+        kind: detected.kind,
         target_path: primary_path,
         artifact_paths: detected.artifact_paths,
         artifact_summary,
@@ -799,6 +830,7 @@ mod tests {
         ScanConfig {
             roots,
             ecosystems: vec![],
+            kind: KindFilter::All,
             max_depth: None,
             min_size: None,
             older_than_days: None,
@@ -832,15 +864,31 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         let all = scan_targets(&default_config(vec![tmp.path().to_path_buf()]), &cancel);
-        assert_eq!(all.targets.len(), 3);
+        assert_eq!(all.targets.len(), 4);
 
-        let web_item = all
+        let web_build = all
             .targets
             .iter()
-            .find(|t| t.ecosystem == Ecosystem::Node)
+            .find(|t| t.ecosystem == Ecosystem::Node && t.kind == ArtifactKind::Build)
             .unwrap();
-        assert_eq!(web_item.size_bytes, 250);
-        assert_eq!(web_item.artifact_paths.len(), 2);
+        assert_eq!(web_build.size_bytes, 50);
+        let web_deps = all
+            .targets
+            .iter()
+            .find(|t| t.ecosystem == Ecosystem::Node && t.kind == ArtifactKind::Deps)
+            .unwrap();
+        assert_eq!(web_deps.size_bytes, 200);
+
+        let mut build_only_cfg = default_config(vec![tmp.path().to_path_buf()]);
+        build_only_cfg.kind = KindFilter::Build;
+        let build_only = scan_targets(&build_only_cfg, &cancel);
+        assert_eq!(build_only.targets.len(), 2);
+        assert!(
+            build_only
+                .targets
+                .iter()
+                .all(|t| t.kind == ArtifactKind::Build)
+        );
 
         let mut rust_only_cfg = default_config(vec![tmp.path().to_path_buf()]);
         rust_only_cfg.ecosystems = vec![Ecosystem::Rust];
@@ -895,6 +943,7 @@ mod tests {
         let (info, warnings) = inspect_target(
             DetectedProject {
                 ecosystem: Ecosystem::Rust,
+                kind: ArtifactKind::Build,
                 project_path: proj,
                 artifact_paths: vec![target],
                 is_custom_target_dir: false,
@@ -1103,6 +1152,7 @@ mod tests {
         let (info, warnings) = inspect_target(
             DetectedProject {
                 ecosystem: Ecosystem::Rust,
+                kind: ArtifactKind::Build,
                 project_path: tmp.path().join("hard"),
                 artifact_paths: vec![target],
                 is_custom_target_dir: false,

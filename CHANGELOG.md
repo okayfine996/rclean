@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-24
+
+### Added
+- Artifact classification separating pure rebuildable outputs (`--kind build`) from downloaded dependencies (`--kind deps`, tagged `[deps]`), plus `default_kind` in `config.toml` and `c` key to cycle `all` / `build` / `deps` in the TUI.
+- Recursive `__pycache__` collection inside Python projects (stopping at nested subprojects with their own markers) with grouped summary labels (e.g. `__pycache__ (x14)`).
+- Expanded Node/Web build artifact detection (`.nx`, `.cache`, `.expo`, `coverage`, `.webpack`, `.rollup.cache`, `.docusaurus`, `storybook-static`) and Android NDK `.cxx` detection.
+- 6 new global cache buckets (20 total): `cargo/target-dir` (`CARGO_TARGET_DIR`), `bun-cache` (`BUN_INSTALL_CACHE_DIR`), `swiftpm-cache`, `cocoapods-cache`, `pub-cache` (`PUB_CACHE`), and `homebrew-cache` (`HOMEBREW_CACHE`), plus `PNPM_HOME` / macOS XDG fallback for `pnpm-store`.
+- Active Python virtual environment guard: detects `$VIRTUAL_ENV` and skips cleaning it unless `--include-locked` is passed.
+- New `sys` ecosystem alias for system-level caches like Homebrew.
+
+### Changed
+- **Safety**: Removed `.swiftpm` from Swift cleanup so committed Xcode schemes are never deleted.
+- **Safety**: Added indicator validation for Gradle `build/` and Flutter `build/` directories, and generalized CMake detection to any direct subdirectory containing `CMakeCache.txt` (or named `cmake-build-*`).
+- **CI/Release**: Consolidated `aarch64-apple-darwin` and `x86_64-apple-darwin` builds onto a single `macos-latest` runner job, added `paths-ignore: ["assets/**"]`, `concurrency` cancellation, job timeouts, grouped Dependabot updates, and upgraded actions (`checkout@v7`, `upload-artifact@v7`, `download-artifact@v8`, `action-gh-release@v3`).
+
 ## [0.2.0] - 2026-12-23
 
 ### Added
@@ -54,7 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Graceful `Ctrl+C` cancellation across scan, clean, cache, and TUI flows (exit code `130`).
 - Dual licensing (`MIT OR Apache-2.0`), bilingual docs (`README.md` / `README.zh-CN.md`), community templates, CI, automated multi-platform releases with `SHA256SUMS.txt`, and cross-platform `install.sh`.
 
-[Unreleased]: https://github.com/okayfine996/xclean/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/okayfine996/xclean/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/okayfine996/xclean/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/okayfine996/xclean/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/okayfine996/rclean/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/okayfine996/rclean/compare/v0.1.0...v0.1.1

@@ -171,23 +171,38 @@ fn multi_language_discovery_and_cleanup() {
     let tmp = TempDir::new().unwrap();
     let rust_t = create_rust_project(tmp.path(), "rs_app", "rs_app", 512);
     let (node_nm, node_next) = create_node_project(tmp.path(), "web_app", "web_app");
+    // Python: root __pycache__ + nested src/pkg/__pycache__ + .venv.
     let (py_venv, py_cache) = create_python_project(tmp.path(), "py_app");
+    let py_nested_cache = tmp.path().join("py_app/src/pkg/__pycache__");
+    fs::create_dir_all(&py_nested_cache).unwrap();
+    fs::write(py_nested_cache.join("mod.pyc"), vec![b'p'; 64]).unwrap();
     let maven_t = create_maven_project(tmp.path(), "jvm_app");
 
-    // Swift SPM
+    // Android Gradle NDK (.cxx) + validated build/classes.
+    let gradle_proj = tmp.path().join("gradle_app");
+    fs::create_dir_all(gradle_proj.join("build/classes")).unwrap();
+    fs::create_dir_all(gradle_proj.join(".cxx")).unwrap();
+    fs::write(gradle_proj.join("build.gradle.kts"), "").unwrap();
+    fs::write(gradle_proj.join("build/classes/App.class"), vec![b'j'; 128]).unwrap();
+    fs::write(gradle_proj.join(".cxx/obj.o"), vec![b'n'; 64]).unwrap();
+
+    // Swift SPM (`.swiftpm` MUST be preserved!)
     let swift_proj = tmp.path().join("swift_app");
     let swift_build = swift_proj.join(".build");
+    let swift_pm = swift_proj.join(".swiftpm/xcode/xcshareddata");
     fs::create_dir_all(&swift_build).unwrap();
+    fs::create_dir_all(&swift_pm).unwrap();
     fs::write(
         swift_proj.join("Package.swift"),
         "// swift-tools-version:5.9\n",
     )
     .unwrap();
     fs::write(swift_build.join("out"), vec![b's'; 128]).unwrap();
+    fs::write(swift_pm.join("app.xcscheme"), "<Scheme/>").unwrap();
 
-    // CMake C++
+    // CMake C++ (custom out/ dir with CMakeCache.txt)
     let cpp_proj = tmp.path().join("cpp_app");
-    let cpp_build = cpp_proj.join("build");
+    let cpp_build = cpp_proj.join("out");
     fs::create_dir_all(&cpp_build).unwrap();
     fs::write(cpp_proj.join("CMakeLists.txt"), "project(cpp_app)\n").unwrap();
     fs::write(
@@ -211,10 +226,10 @@ fn multi_language_discovery_and_cleanup() {
     let flutter_proj = tmp.path().join("flutter_app");
     let flutter_build = flutter_proj.join("build");
     let dart_tool = flutter_proj.join(".dart_tool");
-    fs::create_dir_all(&flutter_build).unwrap();
+    fs::create_dir_all(flutter_build.join("app")).unwrap();
     fs::create_dir_all(&dart_tool).unwrap();
     fs::write(flutter_proj.join("pubspec.yaml"), "name: flutter_app\n").unwrap();
-    fs::write(flutter_build.join("app.apk"), vec![b'f'; 128]).unwrap();
+    fs::write(flutter_build.join("app/app.apk"), vec![b'f'; 128]).unwrap();
     fs::write(dart_tool.join("package_config.json"), "{}").unwrap();
 
     // .NET
@@ -238,7 +253,8 @@ fn multi_language_discovery_and_cleanup() {
         String::from_utf8_lossy(&dry.stderr)
     );
     let json: Value = serde_json::from_slice(&dry.stdout).unwrap();
-    assert_eq!(json["matched_count"], 9, "json: {json}");
+    // 12 entries: rust, node(build), node(deps), python(build), python(deps), maven, gradle, swift, cpp, zig, flutter, dotnet
+    assert_eq!(json["matched_count"], 12, "json: {json}");
 
     let clean = bin_cmd()
         .args(["--no-config", "-y"])
@@ -252,8 +268,12 @@ fn multi_language_discovery_and_cleanup() {
     assert!(!node_next.exists());
     assert!(!py_venv.exists());
     assert!(!py_cache.exists());
+    assert!(!py_nested_cache.exists());
     assert!(!maven_t.exists());
+    assert!(!gradle_proj.join("build").exists());
+    assert!(!gradle_proj.join(".cxx").exists());
     assert!(!swift_build.exists());
+    assert!(swift_pm.join("app.xcscheme").exists());
     assert!(!cpp_build.exists());
     assert!(!zig_out.exists());
     assert!(!zig_cache.exists());
@@ -284,11 +304,31 @@ fn multi_language_safety_guards() {
     fs::write(py.join("pyproject.toml"), "[project]\nname = \"fake_py\"\n").unwrap();
     fs::write(py.join("venv/notes.txt"), b"important").unwrap();
 
-    // CMake build/ without CMakeCache.txt.
+    // CMake build/ and out/ without CMakeCache.txt.
     let cpp = tmp.path().join("fake_cpp");
     fs::create_dir_all(cpp.join("build")).unwrap();
+    fs::create_dir_all(cpp.join("out")).unwrap();
     fs::write(cpp.join("CMakeLists.txt"), "project(fake_cpp)\n").unwrap();
     fs::write(cpp.join("build/manual.txt"), b"important").unwrap();
+    fs::write(cpp.join("out/manual.txt"), b"important").unwrap();
+
+    // Swift `.swiftpm` must never be treated as cleanable.
+    let swift = tmp.path().join("swift_cfg");
+    fs::create_dir_all(swift.join(".swiftpm/xcode")).unwrap();
+    fs::write(swift.join("Package.swift"), "// swift-tools-version:6.0\n").unwrap();
+    fs::write(swift.join(".swiftpm/xcode/scheme.xml"), b"<Scheme/>").unwrap();
+
+    // Gradle build/ without Gradle indicator subdirs.
+    let gradle = tmp.path().join("fake_gradle");
+    fs::create_dir_all(gradle.join("build")).unwrap();
+    fs::write(gradle.join("build.gradle.kts"), "").unwrap();
+    fs::write(gradle.join("build/notes.txt"), b"keep").unwrap();
+
+    // Flutter build/ without Flutter output dirs or .dart_tool.
+    let flutter = tmp.path().join("fake_flutter");
+    fs::create_dir_all(flutter.join("build")).unwrap();
+    fs::write(flutter.join("pubspec.yaml"), "name: fake_flutter\n").unwrap();
+    fs::write(flutter.join("build/notes.txt"), b"keep").unwrap();
 
     // Random unmarked target/.
     let plain = tmp.path().join("plain_dir/target");
@@ -319,6 +359,10 @@ fn multi_language_safety_guards() {
     assert_eq!(json["matched_count"], 0, "json: {json}");
     assert!(py.join("venv/notes.txt").exists());
     assert!(cpp.join("build/manual.txt").exists());
+    assert!(cpp.join("out/manual.txt").exists());
+    assert!(swift.join(".swiftpm/xcode/scheme.xml").exists());
+    assert!(gradle.join("build/notes.txt").exists());
+    assert!(flutter.join("build/notes.txt").exists());
     assert!(plain.join("data.txt").exists());
     assert!(ext.join("keep.js").exists());
     #[cfg(unix)]
@@ -363,6 +407,43 @@ fn lang_filter_and_polyglot_monorepo() {
     assert!(ecos.contains(&"rust"));
     assert!(ecos.contains(&"node"));
     assert!(!ecos.contains(&"python"));
+}
+
+#[test]
+fn kind_filter_separates_build_and_deps() {
+    let tmp = TempDir::new().unwrap();
+    let (nm, next) = create_node_project(tmp.path(), "web_app", "web_app");
+    let (venv, pycache) = create_python_project(tmp.path(), "py_app");
+
+    // --kind build deletes .next and __pycache__ while preserving node_modules and .venv.
+    let clean_build = bin_cmd()
+        .args(["--no-config", "--kind", "build", "-y"])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        clean_build.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&clean_build.stderr)
+    );
+    assert!(!next.exists());
+    assert!(!pycache.exists());
+    assert!(nm.exists());
+    assert!(venv.exists());
+
+    // --kind deps deletes node_modules and .venv.
+    let clean_deps = bin_cmd()
+        .args(["--no-config", "--kind", "deps", "-y"])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        clean_deps.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&clean_deps.stderr)
+    );
+    assert!(!nm.exists());
+    assert!(!venv.exists());
 }
 
 #[test]

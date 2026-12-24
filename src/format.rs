@@ -5,7 +5,7 @@ use serde::Serialize;
 use crate::cache::{CacheBucketInfo, CacheCleanItemResult};
 use crate::cleaner::{CleanItemResult, CleanMode};
 use crate::cli::CleanProfile;
-use crate::ecosystem::Ecosystem;
+use crate::ecosystem::{ArtifactKind, Ecosystem};
 use crate::scanner::{ScanWarning, TargetInfo};
 
 const ONE_MIB_200: u64 = 200 * 1024 * 1024;
@@ -72,6 +72,7 @@ impl Style {
             Ecosystem::Zig => "33",
             Ecosystem::Flutter => "34",
             Ecosystem::Dotnet => "35",
+            Ecosystem::System => "36",
         };
         self.wrap(code, text)
     }
@@ -228,6 +229,9 @@ pub fn render_target_table(
             let modified = format_age(t.last_modified_secs, now_secs);
 
             let mut tags = Vec::new();
+            if t.kind == ArtifactKind::Deps {
+                tags.push("deps");
+            }
             if t.is_workspace {
                 tags.push("ws");
             }
@@ -472,6 +476,7 @@ mod tests {
         let app_target = work.join("app").join("target");
         let targets = vec![TargetInfo {
             ecosystem: Ecosystem::Rust,
+            kind: ArtifactKind::Build,
             target_path: app_target.clone(),
             artifact_paths: vec![app_target],
             artifact_summary: "target".to_string(),
