@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-25
+
+### Added
+- Dedicated developer software cleanup (`xclean apps` subcommand and 3rd TUI tab `Apps`) covering 36 developer tools across 6 categories (`ide`, `apple`, `ai`, `browser`, `container`, `tools`) via a declarative `AppSpec` registry (`src/apps.rs`), with running-app detection and per-directory size breakdowns.
+- Unified 3-tier deletion impact model (`safe`, `re-dl`, `review!`) with explicit `impact_note` and `preserved_note` metadata across `Projects`, `Caches`, and `Apps`, plus `--include-redownload` / `--include-review` (alias `--include-caution`) flags.
+- New `i` Inspect modal in the TUI (with automatic line wrapping for narrow terminals), 2-line live impact footer, inline `[safe]` / `[re-dl]` badges in `Caches`, skipped-count summaries in `Projects`, impact preview in the Confirm modal, and `-v` / `--verbose` per-path breakdown in `xclean cache` and `xclean apps`.
+- Added `zig-cache` (`ZIG_GLOBAL_CACHE_DIR`) as the 21st global cache bucket.
+
+### Changed
+- Parallelized `xclean apps` and `xclean cache` cleanup with `--jobs` support and added live per-item streaming progress in the TUI `Caches` and `Apps` cleaning modals.
+- Added read-only file handling (`remove_directory_force_readonly`) for `pre-commit` caches and as a permanent-delete fallback, and hardened base-directory safety guards (`/` and `~` plus `cache_dir`, `config_dir`, and `data_local_dir`).
+- Split monolithic `src/tui.rs` into focused modules (`src/tui/{mod.rs, state.rs, render.rs, modals.rs}`), consolidated shared path helpers in `src/cleaner.rs`, and deduplicated CLI handler helpers in `src/lib.rs`.
+- Expanded test coverage with `handle_key` interaction tests, `ratatui::backend::TestBackend` 80×24 render smoke tests, partial-failure accounting tests, and `apps` CLI integration tests.
+
+### Fixed
+- Isolated search queries between the `Projects` and `Apps` TUI tabs, and updated `Esc` in normal mode to clear active filters before quitting.
+- Tightened macOS Xcode process marker matching to `xcode.app/contents/macos/xcode` to avoid false `[running]` tags from Command Line Tools (`git`, `mcpbridge`).
+- Displayed both `review!` and `re-dl` warnings simultaneously in the TUI Confirm modal when both are selected.
+- Accurately accounted for `removed_paths` and `freed_bytes` on partial failures or mid-item cancellation in `xclean apps` and updated TUI state accordingly.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added
@@ -69,7 +89,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Graceful `Ctrl+C` cancellation across scan, clean, cache, and TUI flows (exit code `130`).
 - Dual licensing (`MIT OR Apache-2.0`), bilingual docs (`README.md` / `README.zh-CN.md`), community templates, CI, automated multi-platform releases with `SHA256SUMS.txt`, and cross-platform `install.sh`.
 
-[Unreleased]: https://github.com/okayfine996/xclean/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/okayfine996/xclean/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/okayfine996/xclean/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/okayfine996/xclean/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/okayfine996/xclean/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/okayfine996/rclean/compare/v0.1.1...v0.1.2

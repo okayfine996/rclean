@@ -21,7 +21,7 @@ A fast, safe, interactive CLI & TUI cleaner for multi-language developer build a
 | **Java / Kotlin / Android** | `pom.xml`, `build.gradle`, `build.gradle.kts`, `settings.gradle*` | `target` (Maven), `.gradle`, `.cxx` (NDK), `build` *(requires Gradle/Android indicators)* | — | `gradle-cache`, `maven-repo` |
 | **Swift / Xcode** | `Package.swift`, `Podfile`, `*.xcodeproj`, `*.xcworkspace` | `.build` *(`.swiftpm` intentionally skipped to preserve Xcode schemes)* | `Pods` | `xcode-derived-data`, `swiftpm-cache`, `cocoapods-cache` |
 | **C / C++** | `CMakeLists.txt` | Any direct subdir with `CMakeCache.txt`, or `cmake-build-*` | — | — |
-| **Zig** | `build.zig` | `zig-out`, `.zig-cache`, `zig-cache` | — | — |
+| **Zig** | `build.zig` | `zig-out`, `.zig-cache`, `zig-cache` | — | `zig-cache` |
 | **Flutter / Dart** | `pubspec.yaml` | `.dart_tool`, `build` *(requires `.dart_tool` or Flutter outputs)* | — | `pub-cache` |
 | **.NET** | `*.csproj`, `*.fsproj`, `*.vbproj` | `obj`, `bin` *(when `obj/` or `bin/Debug` or `bin/Release` exists)* | — | — |
 | **Go** | — | — | — | `go-build-cache`, `go-mod-cache` *(handles read-only files)* |
@@ -29,7 +29,8 @@ A fast, safe, interactive CLI & TUI cleaner for multi-language developer build a
 
 ## Features
 
-- **Minimalist Animated TUI + Smart CLI**: Opens instantly with live streaming scan, Mole-inspired animations (rotating radar dot, sweeping shimmer bar, rolling ease-out byte counters, selection flash, live cleaning item stream, sparkle completion summary), and unified `Projects` + `Caches` tabs (`Tab` to switch, `l` to cycle language filter, `c` to cycle `all`/`build`/`deps`). Automatically falls back to table/script CLI mode when piped or passed `-y`, `--dry-run`, `--json`, `--quiet`, or `--no-tui`.
+- **Minimalist Animated TUI + Smart CLI**: Opens instantly with live streaming scan, Mole-inspired animations (rotating radar dot, sweeping shimmer bar, rolling ease-out byte counters, selection flash, live cleaning item stream, sparkle completion summary), and unified `Projects` + `Caches` + `Apps` tabs (`Tab` / `1` / `2` / `3` to switch, `l` to cycle language filter, `c` to cycle `all`/`build`/`deps` or software category). Automatically falls back to table/script CLI mode when piped or passed `-y`, `--dry-run`, `--json`, `--quiet`, or `--no-tui`.
+- **Dedicated Developer Software Cleanup (`xclean apps`)**: Scans 36 developer applications across 6 categories (IDEs, Apple/Xcode, AI tools, browsers/testing, containers/compilers, and desktop tools) with an explicit 3-tier impact model (`safe` / `re-dl` / `review!`), exact per-directory paths, preserved-data notes, and running-app detection. Never deletes user settings, extensions, chat history, Docker/Colima VM disks, Android AVDs, or Ollama models.
 - **Build vs. Dependencies Separation**: Node and Python projects split pure rebuildable build caches (`--kind build`) from downloaded dependencies (`--kind deps`, tagged `[deps]`) so you can safely clear `.next` / `__pycache__` without deleting `node_modules` or `.venv`.
 - **Smart Home Scanning**: Running `xclean` with no arguments scans `~` plus the current directory `.` automatically across all supported ecosystems while skipping OS system and media folders under home (`Library`, `Applications`, `Movies`, `Music`, `Pictures`, `Downloads`, `AppData`, etc.).
 - **Polyglot Monorepo Friendly**: A directory containing both `Cargo.toml` and `package.json` produces separate, independently selectable entries (`[rust]` and `[node]`). Hidden artifact dirs (`.venv`, `.next`, `.build`, `.gradle`, `.cxx`, `.dart_tool`) are discovered even without `--include-hidden`.
@@ -98,26 +99,57 @@ xclean cache --dry-run
 xclean cache --lang node,python --dry-run
 xclean cache --only cargo-registry-cache,npm-cache,uv-cache -y
 
+# Inspect or clean developer software caches (IDEs, AI tools, Xcode, browsers, containers, tools)
+xclean apps --dry-run
+xclean apps --dry-run -v                  # show exact paths, impact & preserved data
+xclean apps --category ide,ai --dry-run
+xclean apps --only vscode,cursor,playwright -y
+xclean apps --include-redownload --dry-run # include re-downloadable binaries/runtimes
+xclean apps --include-review --dry-run     # include Xcode Archives (review!)
+
 # Machine-readable JSON output
 xclean --dry-run --json ~/workspace
 ```
+
+## Developer Software Cleanup (`xclean apps`)
+
+`xclean apps` targets **unambiguous** caches, logs, crash dumps, auto-updater leftovers, and rebuildable binaries for 36 developer tools across macOS, Linux, and Windows. User configs, extensions, databases, chat history, VM disk images (`Docker.raw`, `ext4.vhdx`, Colima Lima disks), Android AVDs, Xcode `Products`, Claude `downloads`/`paste-cache`/`shell-snapshots`, and Ollama models are **never** touched.
+
+Every entry across `Projects`, `Caches`, and `Apps` displays an explicit **3-tier deletion impact**:
+- **`safe`**: Auto-rebuilt locally on next launch/build — no data loss, no downloads needed.
+- **`re-dl`**: No personal data lost, but requires network re-download or a re-install command (skipped unless `--include-redownload` / `--only`, or toggled manually with `Space` in TUI).
+- **`review!`**: Cannot be auto-regenerated (e.g. Xcode `.xcarchive` / dSYMs) — skipped unless `--include-review` / `--only`, or toggled manually with `Space` in TUI.
+
+| Category | Software Cleaners | Impact |
+| --- | --- | --- |
+| **ide** | VS Code, VS Code Insiders, Cursor, Windsurf, Trae, Zed, JetBrains IDEs, Android Studio | `safe` |
+| **apple** | Xcode & CoreSimulator caches/logs (excl. `DerivedData` & `Products`) | `safe` |
+| **apple** | Xcode DeviceSupport | `re-dl` |
+| **apple** | Xcode Archives (`.xcarchive` & dSYMs) | `review!` |
+| **ai** | Claude (`cache`/`debug`/`telemetry`), Codex (`cache`/`log`), Antigravity, Ollama cache/logs | `safe` |
+| **ai** | Codex Runtimes, Hugging Face Hub cache (`HUGGINGFACE_HUB_CACHE` / `HF_HOME`) | `re-dl` |
+| **browser** | Playwright, Puppeteer, Cypress, Selenium, Electron / electron-builder | `re-dl` |
+| **container** | Docker Desktop cache/logs, OrbStack cache/logs, Colima cache, ccache / sccache, Dev CLI caches (`typescript`, `node-gyp`, `prisma`, `SwiftLint`) | `safe` |
+| **container** | pre-commit Hooks (`PRE_COMMIT_HOME` / `~/.cache/pre-commit`) | `re-dl` |
+| **tools** | Postman, Insomnia, Bruno, Warp, iTerm2, Slack, Discord, Figma | `safe` |
 
 ## TUI Shortcuts
 
 | Key | Action |
 | --- | --- |
-| `Tab` / `1` / `2` | Switch between `Projects` and `Caches` tabs |
+| `Tab` / `Shift+Tab` / `1` / `2` / `3` | Switch between `Projects`, `Caches`, and `Apps` tabs |
 | `↑` / `↓` or `j` / `k` | Move cursor (`PageUp` / `PageDown` jumps 10) |
+| `i` | Inspect exact directories, per-path sizes, deletion impact & preserved data |
 | `l` | Cycle language filter across discovered ecosystems (`Projects` tab) |
-| `c` | Cycle kind filter (`all` → `build` → `deps`) |
+| `c` | Cycle kind filter (`all` → `build` → `deps`) on `Projects` or category filter on `Apps` |
 | `Space` | Toggle current item (locked Rust projects / active `$VIRTUAL_ENV` cannot be selected) |
-| `a` | Smart toggle-all visible selectable items |
+| `a` | Smart toggle-all visible selectable items (selects only `safe` items on `Apps`) |
 | `n` | Clear selection |
 | `o` | Select visible projects older than 7 days |
-| `/` | Live search filter (`Projects` tab; matches name, path, or language) |
+| `/` | Live search filter (`Projects` and `Apps` tabs) |
 | `s` | Cycle sort (`size` → `age` → `name` → `files`) |
 | `t` | Switch Trash / Permanent delete mode |
-| `r` | Rescan projects and global caches with live animation |
+| `r` | Rescan projects, global caches, and software caches with live animation |
 | `Enter` | Open confirmation modal and start parallel cleanup |
 | `?` | Show full shortcut help and detail breakdown |
 | `q` / `Esc` / `Ctrl+C` | Quit (press `Esc` during cleanup to cancel remaining work) |

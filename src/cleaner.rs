@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +11,52 @@ use walkdir::WalkDir;
 use crate::cli::CleanProfile;
 use crate::ecosystem::{self, ArtifactKind, Ecosystem};
 use crate::scanner::{self, TargetInfo};
+
+/// Explains what happens after deleting a target, cache bucket, or software cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CleanImpact {
+    /// Pure local cache or build output; auto-regenerated locally with no data loss or downloads.
+    Safe,
+    /// Safe to delete (no personal data lost), but requires network re-download or re-install.
+    Redownload,
+    /// May contain artifacts that cannot be auto-regenerated; review explicitly before deleting.
+    Review,
+}
+
+impl CleanImpact {
+    /// Compact label for CLI tables and badges (`safe`, `re-dl`, `review!`).
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Safe => "safe",
+            Self::Redownload => "re-dl",
+            Self::Review => "review!",
+        }
+    }
+
+    /// Clear human-readable badge with glyph for TUI detail lines and modals.
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Safe => "✓ Safe",
+            Self::Redownload => "↻ Re-download",
+            Self::Review => "⚠ Review",
+        }
+    }
+}
+
+impl fmt::Display for CleanImpact {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.short_label())
+    }
+}
+
+/// Measured disk usage for one exact directory slated for removal.
+#[derive(Debug, Clone, Serialize)]
+pub struct PathSizeInfo {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub file_count: u64,
+}
 
 /// Deletion strategy for cleaning project artifacts and global caches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -284,6 +331,30 @@ fn collect_rust_profile_paths(target_path: &Path, profile: CleanProfile) -> Vec<
     }
 }
 
+/// Returns `true` if `path` exists and is a real directory (not a symlink).
+pub fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+/// Returns `true` if `path` is neither a filesystem root nor equal to any canonicalized
+/// directory in `forbidden_roots` (for example, `~`, `~/.cache`, or `~/Library/Caches`).
+///
+/// Only calls `fs::canonicalize` on `path` when it actually exists to avoid unnecessary
+/// failing syscalls on absent candidate directories.
+pub fn is_safe_target_dir(path: &Path, forbidden_roots: &[PathBuf]) -> bool {
+    let canon = if path.exists() {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    if canon.parent().is_none() {
+        return false;
+    }
+    !forbidden_roots.contains(&canon)
+}
+
 /// Removes a directory permanently or sends it to the OS Trash.
 pub fn remove_directory(path: &Path, mode: CleanMode) -> Result<(), String> {
     match mode {
@@ -344,8 +415,12 @@ mod tests {
         TargetInfo {
             ecosystem,
             kind: ArtifactKind::Build,
+            impact: CleanImpact::Safe,
+            impact_note: "test impact",
+            preserved_note: "test preserved",
             target_path,
             artifact_paths,
+            artifact_sizes: Vec::new(),
             artifact_summary,
             project_path: proj.to_path_buf(),
             project_name: name.to_string(),

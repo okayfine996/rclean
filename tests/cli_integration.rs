@@ -873,3 +873,84 @@ fn json_output_validation_and_error_cases() {
     assert_eq!(json["freed_bytes"], json["total_reclaimable_bytes"]);
     assert!(!target.exists());
 }
+
+#[test]
+fn apps_subcommand_dry_run_filters_and_validation() {
+    // --json without -y or -n must fail with exit code 2.
+    let err = bin_cmd().args(["apps", "--json"]).output().unwrap();
+    assert_eq!(err.status.code(), Some(2));
+
+    // --dry-run --json succeeds and emits valid schema.
+    let dry = bin_cmd()
+        .args(["apps", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let json: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert!(matches!(json["mode"].as_str(), Some("dry_run" | "empty")));
+    assert!(json["apps"].is_array());
+    assert_eq!(json["cleaned_count"], 0);
+
+    // --all lists all 36 cleaners even on clean CI machines.
+    let all = bin_cmd()
+        .args(["apps", "--all", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(all.status.success());
+    let json: Value = serde_json::from_slice(&all.stdout).unwrap();
+    assert_eq!(json["apps"].as_array().unwrap().len(), 36);
+    assert!(json["apps"][0]["impact"].is_string());
+    assert!(json["apps"][0]["impact_note"].is_string());
+    assert!(json["apps"][0]["preserved_note"].is_string());
+    assert!(json["redownload_size_bytes"].is_number());
+    assert!(json["review_size_bytes"].is_number());
+
+    // --category ide restricts strictly to IDE entries.
+    let ide = bin_cmd()
+        .args(["apps", "--all", "--category", "ide", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(ide.status.success());
+    let json: Value = serde_json::from_slice(&ide.stdout).unwrap();
+    let apps = json["apps"].as_array().unwrap();
+    assert!(!apps.is_empty());
+    assert!(apps.iter().all(|a| a["category"] == "ide"));
+
+    // --only vscode returns exactly one entry.
+    let only = bin_cmd()
+        .args(["apps", "--only", "vscode", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(only.status.success());
+    let json: Value = serde_json::from_slice(&only.stdout).unwrap();
+    let apps = json["apps"].as_array().unwrap();
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0]["slug"], "vscode");
+
+    // --dry-run -v with --include-redownload / --include-review succeeds cleanly.
+    let verbose = bin_cmd()
+        .args([
+            "apps",
+            "--all",
+            "--dry-run",
+            "-v",
+            "--include-redownload",
+            "--include-review",
+            "--only",
+            "xcode-archives",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verbose.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&verbose.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&verbose.stdout);
+    assert!(stdout.contains("xcode-archives"), "stdout: {stdout}");
+    assert!(stdout.contains("review!"), "stdout: {stdout}");
+}

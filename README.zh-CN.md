@@ -21,7 +21,7 @@
 | **Java / Kotlin / Android** | `pom.xml`, `build.gradle`, `build.gradle.kts`, `settings.gradle*` | `target`（Maven）, `.gradle`, `.cxx`（NDK）, `build`（需含 Gradle/Android 特征目录） | — | `gradle-cache`, `maven-repo` |
 | **Swift / Xcode** | `Package.swift`, `Podfile`, `*.xcodeproj`, `*.xcworkspace` | `.build`（刻意跳过 `.swiftpm` 以保护 Xcode scheme 配置） | `Pods` | `xcode-derived-data`, `swiftpm-cache`, `cocoapods-cache` |
 | **C / C++** | `CMakeLists.txt` | 任意含 `CMakeCache.txt` 的直接子目录，或 `cmake-build-*` | — | — |
-| **Zig** | `build.zig` | `zig-out`, `.zig-cache`, `zig-cache` | — | — |
+| **Zig** | `build.zig` | `zig-out`, `.zig-cache`, `zig-cache` | — | `zig-cache` |
 | **Flutter / Dart** | `pubspec.yaml` | `.dart_tool`, `build`（需存在 `.dart_tool` 或 Flutter 构建产物） | — | `pub-cache` |
 | **.NET** | `*.csproj`, `*.fsproj`, `*.vbproj` | `obj`, `bin`（需存在 `obj/` 或 `bin/Debug` / `bin/Release`） | — | — |
 | **Go** | — | — | — | `go-build-cache`, `go-mod-cache`（自动处理只读权限） |
@@ -29,7 +29,8 @@
 
 ## 核心特性
 
-- **极简动态 TUI + 智能 CLI 双模式**：秒开界面，内置类 Mole 的交互动画（雷达状态点、扫描扫光条、缓动滚动数字、勾选高亮反馈、实时清理项目流、完成闪光提示），并将 `Projects` 与 `Caches` 集成到同一界面（`Tab` 切换，`l` 循环筛选语言，`c` 切换 `all`/`build`/`deps`）。传入 `-y`、`--dry-run`、`--json`、`--quiet`、`--no-tui` 或处于管道时自动切换为表格 CLI 模式。
+- **极简动态 TUI + 智能 CLI 双模式**：秒开界面，内置类 Mole 的交互动画（雷达状态点、扫描扫光条、缓动滚动数字、勾选高亮反馈、实时清理项目流、完成闪光提示），并将 `Projects`、`Caches` 与 `Apps` 集成到同一界面（`Tab` / `1` / `2` / `3` 切换，`l` 循环筛选语言，`c` 切换 `all`/`build`/`deps` 或软件分类）。传入 `-y`、`--dry-run`、`--json`、`--quiet`、`--no-tui` 或处于管道时自动切换为表格 CLI 模式。
+- **专门的开发者软件清理（`xclean apps`）**：覆盖 6 大类共 36 款常用开发软件（IDE、Apple/Xcode、AI 工具、浏览器测试、容器/编译缓存、桌面开发工具），采用清晰的三级删除影响分级（`safe` / `re-dl` / `review!`），明确展示**精确目录路径、删除后会发生什么、哪些数据不会被碰**，并自动检测运行中的应用。绝不删除用户配置、插件、聊天记录、Docker/Colima 虚拟机磁盘、Android AVD、Xcode `Products` 与 Ollama 模型。
 - **构建产物与依赖目录分离**：Node 和 Python 项目将纯构建缓存（`--kind build`）与下载依赖（`--kind deps`，标记 `[deps]`）拆开展示，可以放心只清 `.next` / `__pycache__`，保留 `node_modules` / `.venv`。
 - **默认扫描用户主目录 + 当前目录**：不传参数直接运行 `xclean` 即扫描 `~` 与当前目录 `.`（若当前目录就是 `~` 则自动去重），自动跳过系统与媒体目录。
 - **多语言 Monorepo 支持**：同一目录同时包含 `Cargo.toml` 与 `package.json` 时会分别识别；隐藏产物目录（`.venv`、`.next`、`.build`、`.gradle`、`.cxx`、`.dart_tool`）无需 `--include-hidden` 即可发现。
@@ -97,26 +98,57 @@ xclean cache --dry-run
 xclean cache --lang node,python --dry-run
 xclean cache --only cargo-registry-cache,npm-cache,uv-cache -y
 
+# 查看或清理开发者软件缓存（IDE、AI 工具、Xcode、浏览器测试、容器、开发工具）
+xclean apps --dry-run
+xclean apps --dry-run -v                  # 展开每个精确目录、体积、影响与保留说明
+xclean apps --category ide,ai --dry-run
+xclean apps --only vscode,cursor,playwright -y
+xclean apps --include-redownload --dry-run # 包含需重新下载的二进制/运行时
+xclean apps --include-review --dry-run     # 包含 Xcode Archives（review!）
+
 # 输出 JSON 报告（脚本/CI 集成）
 xclean --dry-run --json ~/workspace
 ```
+
+## 开发者软件清理（`xclean apps`）
+
+`xclean apps` 面向 macOS / Linux / Windows 上 36 款常见开发者软件，只清理**边界清晰、无歧义**的缓存、日志、崩溃转储、自动更新包与可重建二进制文件。用户配置、扩展、数据库、对话记录、虚拟机磁盘（`Docker.raw`、`ext4.vhdx`、Colima Lima 磁盘）、Android AVD、Xcode `Products`、Claude 的 `downloads`/`paste-cache`/`shell-snapshots` 以及 Ollama 模型**绝不触碰**。
+
+`Projects`、`Caches` 与 `Apps` 三个模块均采用统一的**三级删除影响模型**：
+- **`safe`**：纯本地缓存或构建产物，下次启动/构建自动重建，无数据丢失、无需联网。
+- **`re-dl`**：不丢失个人数据，但下次需要联网重新下载或执行安装命令（默认批量清理跳过，可通过 `--include-redownload` / `--only` 或 TUI 中按 `Space` 单独勾选）。
+- **`review!`**：无法自动重建的产物（如 Xcode `.xcarchive` / dSYMs），默认批量清理跳过，需显式 `--include-review` / `--only` 或在 TUI 中核查后按 `Space` 勾选。
+
+| 分类 | 支持软件 | 删除影响 |
+| --- | --- | --- |
+| **ide** | VS Code、VS Code Insiders、Cursor、Windsurf、Trae、Zed、JetBrains IDEs、Android Studio | `safe` |
+| **apple** | Xcode 与 CoreSimulator 缓存/日志（不含由 `xclean cache` 管理的 `DerivedData` 及 `Products`） | `safe` |
+| **apple** | Xcode DeviceSupport | `re-dl` |
+| **apple** | Xcode Archives（`.xcarchive` 与 dSYMs） | `review!` |
+| **ai** | Claude（`cache`/`debug`/`telemetry`）、Codex（`cache`/`log`）、Antigravity、Ollama 缓存/日志 | `safe` |
+| **ai** | Codex Runtimes、Hugging Face Hub 缓存（支持 `HUGGINGFACE_HUB_CACHE` / `HF_HOME`） | `re-dl` |
+| **browser** | Playwright、Puppeteer、Cypress、Selenium、Electron / electron-builder | `re-dl` |
+| **container** | Docker Desktop 缓存/日志、OrbStack 缓存/日志、Colima 缓存、ccache / sccache、Dev CLI 缓存（`typescript`、`node-gyp`、`prisma`、`SwiftLint`） | `safe` |
+| **container** | pre-commit Hooks（`PRE_COMMIT_HOME` / `~/.cache/pre-commit`） | `re-dl` |
+| **tools** | Postman、Insomnia、Bruno、Warp、iTerm2、Slack、Discord、Figma | `safe` |
 
 ## TUI 快捷键
 
 | 按键 | 功能 |
 | --- | --- |
-| `Tab` / `1` / `2` | 切换 `Projects` 与 `Caches` 标签页 |
+| `Tab` / `Shift+Tab` / `1` / `2` / `3` | 切换 `Projects`、`Caches` 与 `Apps` 标签页 |
 | `↑` / `↓` 或 `j` / `k` | 上下移动光标（支持 `PageUp` / `PageDown`） |
+| `i` | 打开详情弹窗，查看精确待删目录、体积、删除影响与保留数据说明 |
 | `l` | 在已发现的语言生态间循环筛选（`Projects` 页） |
-| `c` | 循环筛选类型（`all` → `build` → `deps`） |
+| `c` | 在 `Projects` 页循环筛选类型（`all` → `build` → `deps`），在 `Apps` 页循环筛选软件分类 |
 | `Space` | 勾选 / 取消当前项目（锁定 Rust 项目或激活中的 `$VIRTUAL_ENV` 不可选） |
-| `a` | 智能全选 / 取消全选当前可见可选项 |
+| `a` | 智能全选 / 取消全选当前可见可选项（`Apps` 页默认仅全选 `safe` 项） |
 | `n` | 清空勾选 |
 | `o` | 一键勾选超过 7 天未修改的可见项目 |
-| `/` | 实时搜索过滤（匹配项目名、路径或语言） |
+| `/` | 实时搜索过滤（`Projects` 与 `Apps` 页） |
 | `s` | 切换排序方式（`size` → `age` → `name` → `files`） |
 | `t` | 切换删除模式（永久删除 / 移入废纸篓） |
-| `r` | 重新扫描项目与全局缓存（带动画） |
+| `r` | 重新扫描项目、全局缓存与开发者软件缓存（带动画） |
 | `Enter` | 打开确认弹窗并开始并行清理 |
 | `?` | 查看完整快捷键与当前项目详情 |
 | `q` / `Esc` / `Ctrl+C` | 退出（清理中按 `Esc` 可取消剩余任务） |

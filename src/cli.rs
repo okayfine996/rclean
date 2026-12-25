@@ -5,6 +5,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use serde::Serialize;
 
+use crate::apps::{AppCategory, AppCleanerId};
+use crate::cleaner::CleanImpact;
 use crate::ecosystem::{ArtifactKind, Ecosystem};
 
 /// A fast, safe, interactive multi-language developer build artifact and cache cleaner.
@@ -115,6 +117,9 @@ pub enum Command {
     /// Inspect and clean global developer caches (Cargo, npm/pnpm/yarn, pip/uv, Gradle/Maven, Go, Xcode).
     Cache(CacheArgs),
 
+    /// Inspect and clean developer software caches (IDEs, AI tools, Xcode, browsers, Docker, Postman).
+    Apps(AppsArgs),
+
     /// Manage persistent `xclean` configuration (`config.toml`).
     Config(ConfigArgs),
 
@@ -158,6 +163,65 @@ pub struct CacheArgs {
     /// Suppress table output; only print errors and concise summary.
     #[arg(short, long)]
     pub quiet: bool,
+
+    /// Show exact cache paths, deletion impact, and preserved-data notes.
+    #[arg(short, long)]
+    pub verbose: bool,
+
+    /// Print machine-readable JSON output (requires --yes or --dry-run).
+    #[arg(long)]
+    pub json: bool,
+
+    /// Disable ANSI color output.
+    #[arg(long)]
+    pub no_color: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct AppsArgs {
+    /// Restrict operation to specific software categories (comma-separated or repeatable).
+    #[arg(short = 'c', long = "category", value_enum, value_delimiter = ',')]
+    pub categories: Vec<AppCategory>,
+
+    /// Restrict operation to specific software cleaners (comma-separated or repeatable).
+    #[arg(long, value_enum, value_delimiter = ',')]
+    pub only: Vec<AppCleanerId>,
+
+    /// Include `re-dl` items (browser binaries, runtimes, DeviceSupport, hooks, HF models).
+    #[arg(long)]
+    pub include_redownload: bool,
+
+    /// Include `review!` items (e.g. Xcode Archives that cannot be auto-regenerated).
+    #[arg(long, alias = "include-caution")]
+    pub include_review: bool,
+
+    /// Include empty or not-installed software cleaners in table/JSON output.
+    #[arg(long)]
+    pub all: bool,
+
+    /// Skip confirmation prompt and delete immediately.
+    #[arg(short, long)]
+    pub yes: bool,
+
+    /// Preview software cache directories without deleting anything.
+    #[arg(short = 'n', long)]
+    pub dry_run: bool,
+
+    /// Move software cache directories to OS Trash instead of permanent deletion.
+    #[arg(long)]
+    pub trash: bool,
+
+    /// Number of parallel worker threads (>= 1).
+    #[arg(short = 'j', long)]
+    pub jobs: Option<usize>,
+
+    /// Suppress table output; only print errors and concise summary.
+    #[arg(short, long)]
+    pub quiet: bool,
+
+    /// Show exact directory paths, sizes, deletion impact, and preserved-data notes.
+    #[arg(short, long)]
+    pub verbose: bool,
 
     /// Print machine-readable JSON output (requires --yes or --dry-run).
     #[arg(long)]
@@ -331,11 +395,12 @@ pub enum CacheBucket {
     SwiftPmCache,
     CocoaPodsCache,
     PubCache,
+    ZigCache,
     HomebrewCache,
 }
 
 impl CacheBucket {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::CargoRegistryCache,
         Self::CargoRegistrySrc,
         Self::CargoGitCheckouts,
@@ -355,6 +420,7 @@ impl CacheBucket {
         Self::SwiftPmCache,
         Self::CocoaPodsCache,
         Self::PubCache,
+        Self::ZigCache,
         Self::HomebrewCache,
     ];
 
@@ -371,6 +437,7 @@ impl CacheBucket {
             Self::GoBuildCache | Self::GoModCache => Ecosystem::Go,
             Self::XcodeDerivedData | Self::SwiftPmCache | Self::CocoaPodsCache => Ecosystem::Swift,
             Self::PubCache => Ecosystem::Flutter,
+            Self::ZigCache => Ecosystem::Zig,
             Self::HomebrewCache => Ecosystem::System,
         }
     }
@@ -396,6 +463,7 @@ impl CacheBucket {
             Self::SwiftPmCache => "swiftpm-cache",
             Self::CocoaPodsCache => "cocoapods-cache",
             Self::PubCache => "pub-cache",
+            Self::ZigCache => "zig-cache",
             Self::HomebrewCache => "homebrew-cache",
         }
     }
@@ -421,7 +489,80 @@ impl CacheBucket {
             Self::SwiftPmCache => "SwiftPM global repository cache",
             Self::CocoaPodsCache => "CocoaPods spec & pod cache",
             Self::PubCache => "Dart / Flutter pub cache",
+            Self::ZigCache => "Zig global build cache",
             Self::HomebrewCache => "Homebrew downloaded bottles & archives",
+        }
+    }
+
+    pub fn impact(self) -> CleanImpact {
+        match self {
+            Self::CargoTargetDir | Self::GoBuildCache | Self::XcodeDerivedData | Self::ZigCache => {
+                CleanImpact::Safe
+            }
+            _ => CleanImpact::Redownload,
+        }
+    }
+
+    pub fn impact_note(self) -> &'static str {
+        match self {
+            Self::CargoTargetDir => "Auto-rebuilt locally on next cargo build; no downloads needed",
+            Self::GoBuildCache => "Auto-rebuilt locally on next go build; no downloads needed",
+            Self::XcodeDerivedData => {
+                "Auto-rebuilt locally by Xcode on next build (first build slower)"
+            }
+            Self::ZigCache => "Auto-rebuilt locally on next zig build; no downloads needed",
+            Self::PnpmStore => {
+                "Existing node_modules stay intact (hardlinked); future installs re-download"
+            }
+            Self::CargoRegistryCache
+            | Self::CargoRegistrySrc
+            | Self::CargoGitCheckouts
+            | Self::CargoGitDb => "Future cargo builds re-download needed crates; projects intact",
+            Self::NpmCache | Self::YarnCache | Self::BunCache => {
+                "Existing node_modules stay intact; future installs re-download"
+            }
+            Self::PipCache | Self::UvCache => {
+                "Existing virtualenvs stay intact; future installs re-download"
+            }
+            Self::GradleCache | Self::MavenRepo => {
+                "Next Gradle/Maven build re-downloads dependencies (slower offline)"
+            }
+            Self::GoModCache => "Next go build re-downloads Go modules; go.sum unchanged",
+            Self::SwiftPmCache | Self::CocoaPodsCache => {
+                "Future SwiftPM/pod installs re-download packages; projects intact"
+            }
+            Self::PubCache => "Future 'dart/flutter pub get' re-downloads packages",
+            Self::HomebrewCache => {
+                "Installed brew formulas stay intact; future reinstalls re-download"
+            }
+        }
+    }
+
+    pub fn preserved_note(self) -> &'static str {
+        match self {
+            Self::CargoRegistryCache
+            | Self::CargoRegistrySrc
+            | Self::CargoGitCheckouts
+            | Self::CargoGitDb
+            | Self::CargoTargetDir => {
+                "Preserves ~/.cargo/config.toml, credentials & installed bin/ tools"
+            }
+            Self::NpmCache | Self::PnpmStore | Self::YarnCache | Self::BunCache => {
+                "Preserves project source, lockfiles & installed node_modules"
+            }
+            Self::PipCache | Self::UvCache => "Preserves project source & existing virtualenvs",
+            Self::GradleCache | Self::MavenRepo => {
+                "Preserves project source, build files & gradle.properties"
+            }
+            Self::GoBuildCache | Self::GoModCache => {
+                "Preserves project source, go.mod, go.sum & compiled go/bin binaries"
+            }
+            Self::XcodeDerivedData | Self::SwiftPmCache | Self::CocoaPodsCache => {
+                "Preserves Xcode projects, Archives & committed .swiftpm schemes"
+            }
+            Self::PubCache => "Preserves Flutter/Dart project source & pubspec.lock",
+            Self::ZigCache => "Preserves Zig project source & build.zig",
+            Self::HomebrewCache => "Preserves all installed Homebrew apps & formulas",
         }
     }
 }

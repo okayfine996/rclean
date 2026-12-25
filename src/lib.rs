@@ -9,6 +9,7 @@
 //!
 //! # Modules
 //! - [`anim`] — Pure animation primitives (spinners, shimmer bars, ease-out counters, flash timers).
+//! - [`apps`] — Dedicated developer software cache discovery and cleanup (IDEs, Apple, AI, browsers, containers, tools).
 //! - [`cache`] — Global developer cache discovery and cleanup across ecosystems.
 //! - [`cleaner`] — Parallel Permanent/Trash removal with pre-delete re-validation.
 //! - [`cli`] — Command-line arguments, subcommands, and human-readable size parsing.
@@ -19,6 +20,7 @@
 //! - [`tui`] — Minimalist animated full-screen TUI built with `ratatui`.
 
 pub mod anim;
+pub mod apps;
 pub mod cache;
 pub mod cleaner;
 pub mod cli;
@@ -36,11 +38,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::CommandFactory;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
-use crate::cleaner::CleanMode;
-use crate::cli::{CacheArgs, Cli, Command, ConfigAction, ConfigArgs};
+use crate::cleaner::{CleanImpact, CleanMode};
+use crate::cli::{AppsArgs, CacheArgs, Cli, Command, ConfigAction, ConfigArgs};
 use crate::format::{
-    CacheJsonReport, JsonReport, Style, format_bytes, format_duration_ms, render_cache_table,
-    render_target_table,
+    AppsJsonReport, CacheJsonReport, JsonReport, Style, display_compact_path, format_bytes,
+    format_duration_ms, render_apps_table, render_cache_table, render_target_table,
+    render_verbose_paths,
 };
 use crate::scanner::{ScanConfig, ScanResult};
 use crate::tui::TuiOptions;
@@ -97,6 +100,7 @@ pub fn run_with_io<R: BufRead, W: Write, E: Write>(
         }
         Some(Command::Config(args)) => handle_config(args, &cli, stdout),
         Some(Command::Cache(args)) => handle_cache(args, cancel, stdin, stdout, stderr, io_ctx),
+        Some(Command::Apps(args)) => handle_apps(args, cancel, stdin, stdout, stderr, io_ctx),
         None => handle_clean(cli, cancel, stdin, stdout, stderr, io_ctx),
     }
 }
@@ -143,22 +147,8 @@ fn handle_cache<R: BufRead, W: Write, E: Write>(
     stderr: &mut E,
     io_ctx: IoContext,
 ) -> Result<i32, String> {
-    if let Some(jobs) = args.jobs
-        && jobs == 0
-    {
-        return Err("--jobs must be at least 1".to_string());
-    }
-    if args.json && !args.yes && !args.dry_run {
-        return Err("--json requires --yes or --dry-run to avoid interactive prompts".to_string());
-    }
-
-    let no_color_env = std::env::var_os("NO_COLOR").is_some();
-    let out_style = Style {
-        enabled: io_ctx.stdout_is_tty && !args.no_color && !no_color_env && !args.json,
-    };
-    let err_style = Style {
-        enabled: io_ctx.stderr_is_tty && !args.no_color && !no_color_env && !args.json,
-    };
+    validate_common_flags(args.jobs, args.json, args.yes, args.dry_run)?;
+    let (out_style, err_style) = make_styles(io_ctx, args.no_color, args.json);
 
     let pool = build_pool(args.jobs)?;
     let scan = run_in_pool(pool.as_ref(), || {
@@ -175,6 +165,27 @@ fn handle_cache<R: BufRead, W: Write, E: Write>(
     if !args.quiet && !args.json {
         let table = render_cache_table(&scan.buckets, &out_style);
         write!(stdout, "{table}").map_err(|e| e.to_string())?;
+        if args.verbose {
+            let home = dirs::home_dir();
+            for b in scan.buckets.iter().filter(|b| b.exists) {
+                writeln!(
+                    stdout,
+                    "  {}  {}",
+                    out_style.bold(b.id),
+                    out_style.impact_color(b.impact, b.impact.badge())
+                )
+                .map_err(|e| e.to_string())?;
+                writeln!(
+                    stdout,
+                    "    Path:      {}",
+                    display_compact_path(&b.path, None, home.as_deref())
+                )
+                .map_err(|e| e.to_string())?;
+                writeln!(stdout, "    Impact:    {}", b.impact_note).map_err(|e| e.to_string())?;
+                writeln!(stdout, "    Preserved: {}", b.preserved_note)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         writeln!(
             stdout,
             "{}",
@@ -209,28 +220,38 @@ fn handle_cache<R: BufRead, W: Write, E: Write>(
     }
 
     if !args.yes {
+        let safe_n = scan
+            .buckets
+            .iter()
+            .filter(|b| b.exists && b.impact == CleanImpact::Safe)
+            .count();
+        let redl_n = scan
+            .buckets
+            .iter()
+            .filter(|b| b.exists && b.impact == CleanImpact::Redownload)
+            .count();
+        writeln!(
+            stdout,
+            "Impact: {safe_n} local cache(s) auto-rebuild offline, {redl_n} package cache(s) re-download on future installs."
+        )
+        .map_err(|e| e.to_string())?;
+
         let action = match mode {
             CleanMode::Permanent => "Clean",
             CleanMode::Trash => "Move to Trash",
         };
-        write!(
-            stdout,
+        let prompt = format!(
             "{action} {existing_count} cache bucket(s) and free {}? [y/N] ",
             format_bytes(scan.total_size_bytes)
-        )
-        .map_err(|e| e.to_string())?;
-        stdout.flush().map_err(|e| e.to_string())?;
-
-        let mut answer = String::new();
-        stdin.read_line(&mut answer).map_err(|e| e.to_string())?;
-        let normalized = answer.trim().to_ascii_lowercase();
-        if normalized != "y" && normalized != "yes" {
-            writeln!(stdout, "Aborted. Nothing was deleted.").map_err(|e| e.to_string())?;
+        );
+        if !confirm_yn(stdin, stdout, &prompt)? {
             return Ok(0);
         }
     }
 
-    let summary = cache::clean_caches(&scan.cargo_home, &scan.buckets, mode, &cancel);
+    let summary = run_in_pool(pool.as_ref(), || {
+        cache::clean_caches(&scan.cargo_home, &scan.buckets, mode, &cancel)
+    });
 
     if !args.json {
         for item in summary
@@ -312,6 +333,319 @@ fn handle_cache<R: BufRead, W: Write, E: Write>(
     })
 }
 
+fn handle_apps<R: BufRead, W: Write, E: Write>(
+    args: AppsArgs,
+    cancel: Arc<AtomicBool>,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut E,
+    io_ctx: IoContext,
+) -> Result<i32, String> {
+    validate_common_flags(args.jobs, args.json, args.yes, args.dry_run)?;
+    let (out_style, err_style) = make_styles(io_ctx, args.no_color, args.json);
+
+    let pool = build_pool(args.jobs)?;
+    let scan = run_in_pool(pool.as_ref(), || {
+        apps::scan_apps(&args.categories, &args.only)
+    });
+    let mode = if args.trash {
+        CleanMode::Trash
+    } else {
+        CleanMode::Permanent
+    };
+
+    let display_items: Vec<apps::AppCleanerInfo> = if args.all || !args.only.is_empty() {
+        scan.items.clone()
+    } else {
+        scan.items
+            .iter()
+            .filter(|i| i.exists && i.size_bytes > 0)
+            .cloned()
+            .collect()
+    };
+
+    let allow_redownload = args.include_redownload || !args.only.is_empty();
+    let allow_review = args.include_review || !args.only.is_empty();
+    let mut cleanable: Vec<apps::AppCleanerInfo> = Vec::new();
+    let mut redownload_skipped_count = 0usize;
+    let mut review_skipped_count = 0usize;
+    for item in &scan.items {
+        if !item.exists || item.size_bytes == 0 {
+            continue;
+        }
+        match item.impact {
+            CleanImpact::Safe => cleanable.push(item.clone()),
+            CleanImpact::Redownload if allow_redownload => cleanable.push(item.clone()),
+            CleanImpact::Redownload => redownload_skipped_count += 1,
+            CleanImpact::Review if allow_review => cleanable.push(item.clone()),
+            CleanImpact::Review => review_skipped_count += 1,
+        }
+    }
+
+    let cleanable_bytes: u64 = cleanable.iter().map(|i| i.size_bytes).sum();
+    let existing_count = scan.items.iter().filter(|i| i.exists).count();
+
+    if !args.quiet && !args.json {
+        if !display_items.is_empty() {
+            let table = render_apps_table(&display_items, &out_style);
+            write!(stdout, "{table}").map_err(|e| e.to_string())?;
+            if args.verbose {
+                let home = dirs::home_dir();
+                for item in display_items.iter().filter(|i| i.exists) {
+                    writeln!(
+                        stdout,
+                        "  {}  {}  {}",
+                        out_style.bold(item.slug),
+                        out_style.impact_color(item.impact, item.impact.badge()),
+                        if item.is_running {
+                            out_style.yellow("[running]")
+                        } else {
+                            String::new()
+                        }
+                    )
+                    .map_err(|e| e.to_string())?;
+                    writeln!(stdout, "    Impact:    {}", item.impact_note)
+                        .map_err(|e| e.to_string())?;
+                    writeln!(stdout, "    Preserved: {}", item.preserved_note)
+                        .map_err(|e| e.to_string())?;
+                    write!(
+                        stdout,
+                        "{}",
+                        render_verbose_paths(&item.path_sizes, home.as_deref(), &out_style)
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        let summary_line = format!(
+            "Found {existing_count} software cache(s) ({} total, {} safe, {} re-dl, {} review) in {}",
+            format_bytes(scan.total_size_bytes),
+            format_bytes(scan.safe_size_bytes),
+            format_bytes(scan.redownload_size_bytes),
+            format_bytes(scan.review_size_bytes),
+            format_duration_ms(scan.elapsed_ms)
+        );
+        let mut skipped_notes = Vec::new();
+        if redownload_skipped_count > 0 {
+            skipped_notes.push(format!(
+                "{redownload_skipped_count} re-dl skipped (--include-redownload)"
+            ));
+        }
+        if review_skipped_count > 0 {
+            skipped_notes.push(format!(
+                "{review_skipped_count} review skipped (--include-review)"
+            ));
+        }
+        if skipped_notes.is_empty() {
+            writeln!(stdout, "{}", out_style.bold(&summary_line)).map_err(|e| e.to_string())?;
+        } else {
+            writeln!(
+                stdout,
+                "{} {}",
+                out_style.bold(&summary_line),
+                out_style.dim(&format!("({})", skipped_notes.join("; ")))
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
+    if cleanable.is_empty() && !(args.dry_run && existing_count > 0) {
+        if args.json {
+            let report_mode = if existing_count == 0 {
+                "empty"
+            } else {
+                "dry_run"
+            };
+            write_apps_json_report(
+                stdout,
+                report_mode,
+                mode,
+                &scan,
+                &display_items,
+                redownload_skipped_count,
+                review_skipped_count,
+                Vec::new(),
+                0,
+                0,
+                0,
+                0,
+                0,
+            )?;
+        } else if !args.quiet && existing_count == 0 {
+            writeln!(stdout, "No developer software caches found.").map_err(|e| e.to_string())?;
+        }
+        return Ok(0);
+    }
+
+    if args.dry_run {
+        if args.json {
+            write_apps_json_report(
+                stdout,
+                "dry_run",
+                mode,
+                &scan,
+                &display_items,
+                redownload_skipped_count,
+                review_skipped_count,
+                Vec::new(),
+                0,
+                0,
+                0,
+                0,
+                0,
+            )?;
+        } else if !args.quiet {
+            writeln!(
+                stdout,
+                "{}",
+                out_style.yellow("Dry run enabled: nothing was deleted.")
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        return Ok(0);
+    }
+
+    if !args.yes {
+        let safe_count = cleanable
+            .iter()
+            .filter(|i| i.impact == CleanImpact::Safe)
+            .count();
+        let redl_count = cleanable
+            .iter()
+            .filter(|i| i.impact == CleanImpact::Redownload)
+            .count();
+        let review_count = cleanable
+            .iter()
+            .filter(|i| i.impact == CleanImpact::Review)
+            .count();
+        let running_count = cleanable.iter().filter(|i| i.is_running).count();
+
+        writeln!(
+            stdout,
+            "Impact: {safe_count} safe (auto-rebuild locally), {redl_count} re-dl (requires re-download/re-install), {review_count} review (check carefully)."
+        )
+        .map_err(|e| e.to_string())?;
+
+        if running_count > 0 || review_count > 0 {
+            let mut warnings = Vec::new();
+            if running_count > 0 {
+                warnings.push(format!("{running_count} running app(s)"));
+            }
+            if review_count > 0 {
+                warnings.push(format!(
+                    "{review_count} review item(s) that CANNOT be auto-regenerated"
+                ));
+            }
+            writeln!(
+                stdout,
+                "{} selection includes {}.",
+                out_style.yellow("Warning:"),
+                warnings.join(" and ")
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let action = match mode {
+            CleanMode::Permanent => "Clean",
+            CleanMode::Trash => "Move to Trash",
+        };
+        let prompt = format!(
+            "{action} {} software cache(s) and free {}? [y/N] ",
+            cleanable.len(),
+            format_bytes(cleanable_bytes)
+        );
+        if !confirm_yn(stdin, stdout, &prompt)? {
+            return Ok(0);
+        }
+    }
+
+    let summary = run_in_pool(pool.as_ref(), || {
+        apps::clean_apps(&cleanable, mode, &cancel)
+    });
+
+    if !args.json {
+        for item in summary
+            .results
+            .iter()
+            .filter(|r| !r.removed && !r.cancelled)
+        {
+            writeln!(
+                stderr,
+                "{} failed to remove {}: {}",
+                err_style.red("Error:"),
+                item.slug,
+                item.error.as_deref().unwrap_or("unknown error")
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
+    if args.json {
+        let report_mode = if summary.cancelled_count > 0 {
+            "cancelled"
+        } else {
+            "cleaned"
+        };
+        write_apps_json_report(
+            stdout,
+            report_mode,
+            mode,
+            &scan,
+            &display_items,
+            redownload_skipped_count,
+            review_skipped_count,
+            summary.results,
+            summary.cleaned_count,
+            summary.failed_count,
+            summary.cancelled_count,
+            summary.freed_bytes,
+            summary.elapsed_ms,
+        )?;
+    } else if summary.cancelled_count > 0 {
+        writeln!(
+            stdout,
+            "{}",
+            out_style.yellow(&format!(
+                "Cancelled: cleaned {} software cache(s), freed {} ({} skipped).",
+                summary.cleaned_count,
+                format_bytes(summary.freed_bytes),
+                summary.cancelled_count
+            ))
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(130);
+    } else {
+        let verb = match mode {
+            CleanMode::Permanent => "Cleaned",
+            CleanMode::Trash => "Moved to Trash:",
+        };
+        let msg = format!(
+            "{verb} {} software cache(s), freed {} in {}{}.",
+            summary.cleaned_count,
+            format_bytes(summary.freed_bytes),
+            format_duration_ms(summary.elapsed_ms),
+            if summary.failed_count > 0 {
+                format!(" ({} failed)", summary.failed_count)
+            } else {
+                String::new()
+            }
+        );
+        if summary.failed_count > 0 {
+            writeln!(stdout, "{}", out_style.yellow(&msg)).map_err(|e| e.to_string())?;
+        } else {
+            writeln!(stdout, "{}", out_style.green(&msg)).map_err(|e| e.to_string())?;
+        }
+    }
+
+    Ok(if summary.cancelled_count > 0 {
+        130
+    } else if summary.failed_count > 0 {
+        1
+    } else {
+        0
+    })
+}
+
 fn handle_clean<R: BufRead, W: Write, E: Write>(
     cli: Cli,
     cancel: Arc<AtomicBool>,
@@ -320,15 +654,7 @@ fn handle_clean<R: BufRead, W: Write, E: Write>(
     stderr: &mut E,
     io_ctx: IoContext,
 ) -> Result<i32, String> {
-    if let Some(jobs) = cli.jobs
-        && jobs == 0
-    {
-        return Err("--jobs must be at least 1".to_string());
-    }
-
-    if cli.json && !cli.yes && !cli.dry_run {
-        return Err("--json requires --yes or --dry-run to avoid interactive prompts".to_string());
-    }
+    validate_common_flags(cli.jobs, cli.json, cli.yes, cli.dry_run)?;
 
     if cli.interactive && !(io_ctx.stdin_is_tty && io_ctx.stdout_is_tty) {
         return Err("--interactive requires a TTY terminal".to_string());
@@ -351,13 +677,7 @@ fn handle_clean<R: BufRead, W: Write, E: Write>(
         io_ctx.stdin_is_tty && io_ctx.stdout_is_tty && io_ctx.stderr_is_tty
     };
 
-    let no_color_env = std::env::var_os("NO_COLOR").is_some();
-    let out_style = Style {
-        enabled: io_ctx.stdout_is_tty && !cli.no_color && !no_color_env && !cli.json,
-    };
-    let err_style = Style {
-        enabled: io_ctx.stderr_is_tty && !cli.no_color && !no_color_env && !cli.json,
-    };
+    let (out_style, err_style) = make_styles(io_ctx, cli.no_color, cli.json);
 
     let delete_mode = if settings.trash {
         CleanMode::Trash
@@ -577,25 +897,41 @@ fn handle_clean<R: BufRead, W: Write, E: Write>(
     }
 
     if !cli.yes {
+        let build_n = scan_result
+            .targets
+            .iter()
+            .filter(|t| t.impact == CleanImpact::Safe)
+            .count();
+        let deps_n = scan_result
+            .targets
+            .iter()
+            .filter(|t| t.impact == CleanImpact::Redownload)
+            .count();
+        if deps_n > 0 {
+            writeln!(
+                stdout,
+                "Impact: {build_n} build output(s) auto-rebuild locally, {deps_n} dependency dir(s) require re-install."
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            writeln!(
+                stdout,
+                "Impact: {build_n} build output(s) auto-rebuild locally (source & dependencies untouched)."
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
         let count = scan_result.targets.len();
         let noun = if count == 1 { "project" } else { "projects" };
         let action = match delete_mode {
             CleanMode::Permanent => "Clean",
             CleanMode::Trash => "Move to Trash",
         };
-        write!(
-            stdout,
+        let prompt = format!(
             "{action} {count} {noun} and free {}? [y/N] ",
             format_bytes(scan_result.total_reclaimable_bytes)
-        )
-        .map_err(|e| e.to_string())?;
-        stdout.flush().map_err(|e| e.to_string())?;
-
-        let mut answer = String::new();
-        stdin.read_line(&mut answer).map_err(|e| e.to_string())?;
-        let normalized = answer.trim().to_ascii_lowercase();
-        if normalized != "y" && normalized != "yes" {
-            writeln!(stdout, "Aborted. Nothing was deleted.").map_err(|e| e.to_string())?;
+        );
+        if !confirm_yn(stdin, stdout, &prompt)? {
             return Ok(0);
         }
     }
@@ -704,13 +1040,67 @@ fn handle_clean<R: BufRead, W: Write, E: Write>(
         }
     }
 
-    Ok(if clean_summary.cancelled_count > 0 {
+    Ok(exit_code_for(
+        clean_summary.failed_count,
+        clean_summary.cancelled_count,
+    ))
+}
+
+fn validate_common_flags(
+    jobs: Option<usize>,
+    json: bool,
+    yes: bool,
+    dry_run: bool,
+) -> Result<(), String> {
+    if let Some(j) = jobs
+        && j == 0
+    {
+        return Err("--jobs must be at least 1".to_string());
+    }
+    if json && !yes && !dry_run {
+        return Err("--json requires --yes or --dry-run to avoid interactive prompts".to_string());
+    }
+    Ok(())
+}
+
+fn make_styles(io_ctx: IoContext, no_color: bool, json: bool) -> (Style, Style) {
+    let no_color_env = std::env::var_os("NO_COLOR").is_some();
+    let out_style = Style {
+        enabled: io_ctx.stdout_is_tty && !no_color && !no_color_env && !json,
+    };
+    let err_style = Style {
+        enabled: io_ctx.stderr_is_tty && !no_color && !no_color_env && !json,
+    };
+    (out_style, err_style)
+}
+
+fn confirm_yn<R: BufRead, W: Write>(
+    stdin: &mut R,
+    stdout: &mut W,
+    prompt: &str,
+) -> Result<bool, String> {
+    write!(stdout, "{prompt}").map_err(|e| e.to_string())?;
+    stdout.flush().map_err(|e| e.to_string())?;
+
+    let mut answer = String::new();
+    stdin.read_line(&mut answer).map_err(|e| e.to_string())?;
+    let normalized = answer.trim().to_ascii_lowercase();
+    if normalized == "y" || normalized == "yes" {
+        Ok(true)
+    } else {
+        writeln!(stdout, "Aborted. Nothing was deleted.").map_err(|e| e.to_string())?;
+        Ok(false)
+    }
+}
+
+fn exit_code_for(failed_count: usize, cancelled_count: usize) -> i32 {
+    if cancelled_count > 0 {
         130
-    } else if clean_summary.failed_count > 0 {
+    } else if failed_count > 0 {
         1
     } else {
         0
-    })
+    }
 }
 
 fn format_skip_notes(scan: &ScanResult) -> String {
@@ -820,6 +1210,46 @@ fn write_cache_json_report<W: Write>(
         scan_elapsed_ms: scan.elapsed_ms,
         clean_elapsed_ms,
         buckets: scan.buckets.clone(),
+        results,
+    };
+
+    let json = serde_json::to_string_pretty(&report)
+        .map_err(|e| format!("failed to serialize JSON report: {e}"))?;
+    writeln!(stdout, "{json}").map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_apps_json_report<W: Write>(
+    stdout: &mut W,
+    mode: &'static str,
+    delete_mode: CleanMode,
+    scan: &apps::AppScanResult,
+    apps_list: &[apps::AppCleanerInfo],
+    redownload_skipped_count: usize,
+    review_skipped_count: usize,
+    results: Vec<apps::AppCleanItemResult>,
+    cleaned_count: usize,
+    failed_count: usize,
+    cancelled_count: usize,
+    freed_bytes: u64,
+    clean_elapsed_ms: u128,
+) -> Result<(), String> {
+    let report = AppsJsonReport {
+        mode,
+        delete_mode,
+        total_size_bytes: scan.total_size_bytes,
+        safe_size_bytes: scan.safe_size_bytes,
+        redownload_size_bytes: scan.redownload_size_bytes,
+        review_size_bytes: scan.review_size_bytes,
+        redownload_skipped_count,
+        review_skipped_count,
+        cleaned_count,
+        failed_count,
+        cancelled_count,
+        freed_bytes,
+        scan_elapsed_ms: scan.elapsed_ms,
+        clean_elapsed_ms,
+        apps: apps_list.to_vec(),
         results,
     };
 

@@ -8,6 +8,8 @@ use clap::ValueEnum;
 use serde::Serialize;
 use walkdir::WalkDir;
 
+use crate::cleaner::CleanImpact;
+
 /// Supported programming language ecosystems for artifact discovery and global caches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, ValueEnum, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -105,6 +107,74 @@ impl ArtifactKind {
 impl fmt::Display for ArtifactKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.short_label())
+    }
+}
+
+/// Deletion impact classification for a project's `(ecosystem, kind)` pair.
+pub fn impact_for(_ecosystem: Ecosystem, kind: ArtifactKind) -> CleanImpact {
+    match kind {
+        ArtifactKind::Build => CleanImpact::Safe,
+        ArtifactKind::Deps => CleanImpact::Redownload,
+    }
+}
+
+/// Clear explanation of what happens after removing a project's artifacts.
+pub fn impact_note(ecosystem: Ecosystem, kind: ArtifactKind) -> &'static str {
+    match (ecosystem, kind) {
+        (Ecosystem::Rust, _) => "Auto-rebuilt locally on next 'cargo build'; no source lost",
+        (Ecosystem::Node, ArtifactKind::Build) => {
+            "Auto-rebuilt locally on next dev/build command; node_modules kept"
+        }
+        (Ecosystem::Node, ArtifactKind::Deps) => {
+            "Re-run 'npm/pnpm/yarn/bun install' before running or building project"
+        }
+        (Ecosystem::Python, ArtifactKind::Build) => {
+            "Auto-rebuilt locally on next Python/pytest/mypy/ruff run"
+        }
+        (Ecosystem::Python, ArtifactKind::Deps) => {
+            "Recreate virtualenv & reinstall packages (e.g. 'uv sync' or 'pip install')"
+        }
+        (Ecosystem::Java, _) => "Auto-rebuilt locally by Gradle/Maven on next build",
+        (Ecosystem::Swift, ArtifactKind::Build) => {
+            "Auto-rebuilt locally on next 'swift build' (.swiftpm kept)"
+        }
+        (Ecosystem::Swift, ArtifactKind::Deps) => {
+            "Re-run 'pod install' before building iOS/macOS project"
+        }
+        (Ecosystem::Cpp, _) => "Re-run CMake configure & build to regenerate",
+        (Ecosystem::Zig, _) => "Auto-rebuilt locally on next 'zig build'",
+        (Ecosystem::Flutter, _) => "Re-run 'flutter pub get' / 'flutter build' to regenerate",
+        (Ecosystem::Dotnet, _) => "Auto-rebuilt locally on next 'dotnet build'",
+        _ => "Rebuildable generated artifacts",
+    }
+}
+
+/// Explicitly states which project files are never touched.
+pub fn preserved_note(ecosystem: Ecosystem, kind: ArtifactKind) -> &'static str {
+    match (ecosystem, kind) {
+        (Ecosystem::Rust, _) => "Preserves Cargo.toml, Cargo.lock, src/ & .cargo/",
+        (Ecosystem::Node, ArtifactKind::Build) => {
+            "Preserves source, package.json, lockfiles & node_modules"
+        }
+        (Ecosystem::Node, ArtifactKind::Deps) => "Preserves source, package.json & lockfiles",
+        (Ecosystem::Python, ArtifactKind::Build) => {
+            "Preserves source, pyproject.toml, lockfiles & .venv"
+        }
+        (Ecosystem::Python, ArtifactKind::Deps) => {
+            "Preserves source, pyproject.toml & lockfiles (active $VIRTUAL_ENV skipped)"
+        }
+        (Ecosystem::Java, _) => "Preserves source, pom.xml, build.gradle* & .idea/",
+        (Ecosystem::Swift, ArtifactKind::Build) => {
+            "Preserves Package.swift, Sources/ & .swiftpm Xcode schemes"
+        }
+        (Ecosystem::Swift, ArtifactKind::Deps) => {
+            "Preserves Podfile, Podfile.lock, Xcode project & Sources/"
+        }
+        (Ecosystem::Cpp, _) => "Preserves CMakeLists.txt, headers & source files",
+        (Ecosystem::Zig, _) => "Preserves build.zig, build.zig.zon & src/",
+        (Ecosystem::Flutter, _) => "Preserves pubspec.yaml, pubspec.lock & lib/",
+        (Ecosystem::Dotnet, _) => "Preserves .csproj/.fsproj/.vbproj & source files",
+        _ => "Preserves project manifests & source code",
     }
 }
 
@@ -214,9 +284,7 @@ const FLUTTER_BUILD_INDICATORS: &[&str] = &[
 
 /// Returns `true` if `path` exists and is a real directory (not a symlink).
 pub fn is_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_dir())
-        .unwrap_or(false)
+    crate::cleaner::is_real_dir(path)
 }
 
 /// Returns `true` if `path` is a real Rust `Cargo.toml` custom `build.target-dir`.

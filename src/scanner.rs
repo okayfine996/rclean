@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 use walkdir::WalkDir;
 
+use crate::cleaner::{CleanImpact, PathSizeInfo};
 use crate::cli::{CleanProfile, KindFilter, SortField};
 use crate::ecosystem::{self, ArtifactKind, DetectedProject, Ecosystem};
 
@@ -94,10 +95,15 @@ impl ProfileBreakdown {
 pub struct TargetInfo {
     pub ecosystem: Ecosystem,
     pub kind: ArtifactKind,
+    pub impact: CleanImpact,
+    pub impact_note: &'static str,
+    pub preserved_note: &'static str,
     /// Primary artifact path (first element of `artifact_paths`), used as a stable key.
     pub target_path: PathBuf,
     /// All artifact directories belonging to this `(project_path, ecosystem)` group.
     pub artifact_paths: Vec<PathBuf>,
+    /// Per-directory size breakdown for exact inspection before deletion.
+    pub artifact_sizes: Vec<PathSizeInfo>,
     /// Compact comma-separated artifact directory names (e.g. `"node_modules, .next"`).
     pub artifact_summary: String,
     pub project_path: PathBuf,
@@ -136,6 +142,7 @@ pub struct ScanResult {
 
 /// Incremental event emitted during [`scan_targets_streaming`].
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum ScanProgress {
     /// Directory currently being traversed (throttled).
     Visiting(PathBuf),
@@ -658,6 +665,7 @@ fn inspect_target(
     let mut warnings = Vec::new();
     let mut size_bytes = 0u64;
     let mut file_count = 0u64;
+    let mut artifact_sizes = Vec::with_capacity(detected.artifact_paths.len());
     let mut breakdown = ProfileBreakdown::default();
     let mut latest_file_mtime: Option<SystemTime> = None;
 
@@ -665,6 +673,8 @@ fn inspect_target(
     let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
 
     for artifact_path in &detected.artifact_paths {
+        let mut dir_bytes = 0u64;
+        let mut dir_files = 0u64;
         for res in WalkDir::new(artifact_path).follow_links(false) {
             let entry = match res {
                 Ok(entry) => entry,
@@ -694,6 +704,7 @@ fn inspect_target(
             };
 
             file_count = file_count.saturating_add(1);
+            dir_files = dir_files.saturating_add(1);
 
             if let Ok(modified) = meta.modified() {
                 latest_file_mtime = Some(match latest_file_mtime {
@@ -712,6 +723,7 @@ fn inspect_target(
 
             let len = meta.len();
             size_bytes = size_bytes.saturating_add(len);
+            dir_bytes = dir_bytes.saturating_add(len);
 
             if detected.ecosystem == Ecosystem::Rust {
                 if let Ok(rel) = entry.path().strip_prefix(artifact_path) {
@@ -747,7 +759,17 @@ fn inspect_target(
                 }
             }
         }
+        artifact_sizes.push(PathSizeInfo {
+            path: artifact_path.clone(),
+            size_bytes: dir_bytes,
+            file_count: dir_files,
+        });
     }
+    artifact_sizes.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| a.path.cmp(&b.path))
+    });
 
     let primary_path = detected.artifact_paths[0].clone();
     let final_mtime =
@@ -777,8 +799,12 @@ fn inspect_target(
     let info = TargetInfo {
         ecosystem: detected.ecosystem,
         kind: detected.kind,
+        impact: ecosystem::impact_for(detected.ecosystem, detected.kind),
+        impact_note: ecosystem::impact_note(detected.ecosystem, detected.kind),
+        preserved_note: ecosystem::preserved_note(detected.ecosystem, detected.kind),
         target_path: primary_path,
         artifact_paths: detected.artifact_paths,
+        artifact_sizes,
         artifact_summary,
         project_path: detected.project_path,
         project_name,

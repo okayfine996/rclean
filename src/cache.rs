@@ -8,7 +8,9 @@ use rayon::prelude::*;
 use serde::Serialize;
 use walkdir::WalkDir;
 
-use crate::cleaner::{CleanMode, remove_directory, remove_directory_force_readonly};
+use crate::cleaner::{
+    CleanImpact, CleanMode, is_real_dir, remove_directory, remove_directory_force_readonly,
+};
 use crate::cli::CacheBucket;
 use crate::ecosystem::Ecosystem;
 
@@ -19,6 +21,9 @@ pub struct CacheBucketInfo {
     pub bucket: CacheBucket,
     pub id: &'static str,
     pub label: &'static str,
+    pub impact: CleanImpact,
+    pub impact_note: &'static str,
+    pub preserved_note: &'static str,
     pub path: PathBuf,
     pub exists: bool,
     pub size_bytes: u64,
@@ -213,6 +218,21 @@ pub fn resolve_bucket_path(
                 home.map(|h| h.join(".pub-cache"))
             }
         }
+        CacheBucket::ZigCache => {
+            if let Some(env_zig) = std::env::var_os("ZIG_GLOBAL_CACHE_DIR")
+                && !env_zig.is_empty()
+            {
+                let path = PathBuf::from(env_zig);
+                if is_safe_custom_cache_dir(&path, home) {
+                    return Some(path);
+                }
+            }
+            if cfg!(windows) {
+                cache_dir.map(|d| d.join("zig"))
+            } else {
+                home.map(|h| h.join(".cache/zig"))
+            }
+        }
         CacheBucket::HomebrewCache => {
             if let Some(env_brew) = std::env::var_os("HOMEBREW_CACHE")
                 && !env_brew.is_empty()
@@ -301,6 +321,9 @@ fn inspect_bucket(bucket: CacheBucket, path: PathBuf) -> CacheBucketInfo {
             bucket,
             id: bucket.id(),
             label: bucket.label(),
+            impact: bucket.impact(),
+            impact_note: bucket.impact_note(),
+            preserved_note: bucket.preserved_note(),
             path,
             exists: false,
             size_bytes: 0,
@@ -314,6 +337,9 @@ fn inspect_bucket(bucket: CacheBucket, path: PathBuf) -> CacheBucketInfo {
             bucket,
             id: bucket.id(),
             label: bucket.label(),
+            impact: bucket.impact(),
+            impact_note: bucket.impact_note(),
+            preserved_note: bucket.preserved_note(),
             path,
             exists: false,
             size_bytes: 0,
@@ -355,6 +381,9 @@ fn inspect_bucket(bucket: CacheBucket, path: PathBuf) -> CacheBucketInfo {
         bucket,
         id: bucket.id(),
         label: bucket.label(),
+        impact: bucket.impact(),
+        impact_note: bucket.impact_note(),
+        preserved_note: bucket.preserved_note(),
         path,
         exists: true,
         size_bytes,
@@ -370,15 +399,29 @@ pub fn clean_caches(
     mode: CleanMode,
     cancel: &AtomicBool,
 ) -> CacheCleanSummary {
+    clean_caches_with_progress(cargo_home, buckets, mode, cancel, |_| {})
+}
+
+/// Cleans the selected global cache buckets in parallel, invoking `on_done` after each bucket finishes.
+pub fn clean_caches_with_progress<F>(
+    cargo_home: &Path,
+    buckets: &[CacheBucketInfo],
+    mode: CleanMode,
+    cancel: &AtomicBool,
+    on_done: F,
+) -> CacheCleanSummary
+where
+    F: Fn(&CacheCleanItemResult) + Sync,
+{
     let start = Instant::now();
     let home = dirs::home_dir();
+    let existing: Vec<&CacheBucketInfo> = buckets.iter().filter(|b| b.exists).collect();
 
-    let results: Vec<CacheCleanItemResult> = buckets
-        .iter()
-        .filter(|b| b.exists)
+    let results: Vec<CacheCleanItemResult> = existing
+        .par_iter()
         .map(|info| {
-            if cancel.load(Ordering::Relaxed) {
-                return CacheCleanItemResult {
+            let item = if cancel.load(Ordering::Relaxed) {
+                CacheCleanItemResult {
                     ecosystem: info.ecosystem,
                     bucket: info.bucket,
                     path: info.path.clone(),
@@ -386,59 +429,64 @@ pub fn clean_caches(
                     removed: false,
                     cancelled: true,
                     error: None,
-                };
-            }
-
-            let expected = resolve_bucket_path(info.bucket, cargo_home, home.as_deref());
-            let mut is_valid = expected.as_deref() == Some(info.path.as_path())
-                && fs::symlink_metadata(&info.path)
-                    .map(|m| m.file_type().is_dir())
-                    .unwrap_or(false);
-            if is_valid && info.bucket == CacheBucket::CargoTargetDir {
-                is_valid = is_safe_custom_cache_dir(&info.path, home.as_deref());
-            }
-
-            if !is_valid {
-                return CacheCleanItemResult {
-                    ecosystem: info.ecosystem,
-                    bucket: info.bucket,
-                    path: info.path.clone(),
-                    size_bytes: info.size_bytes,
-                    removed: false,
-                    cancelled: false,
-                    error: Some(
-                        "Refused to remove: path is not a valid developer cache directory"
-                            .to_string(),
-                    ),
-                };
-            }
-
-            let res = if info.bucket == CacheBucket::GoModCache {
-                remove_directory_force_readonly(&info.path, mode)
+                }
             } else {
-                remove_directory(&info.path, mode)
-            };
+                let expected = resolve_bucket_path(info.bucket, cargo_home, home.as_deref());
+                let mut is_valid =
+                    expected.as_deref() == Some(info.path.as_path()) && is_real_dir(&info.path);
+                if is_valid
+                    && matches!(
+                        info.bucket,
+                        CacheBucket::CargoTargetDir | CacheBucket::ZigCache
+                    )
+                {
+                    is_valid = is_safe_custom_cache_dir(&info.path, home.as_deref());
+                }
 
-            match res {
-                Ok(()) => CacheCleanItemResult {
-                    ecosystem: info.ecosystem,
-                    bucket: info.bucket,
-                    path: info.path.clone(),
-                    size_bytes: info.size_bytes,
-                    removed: true,
-                    cancelled: false,
-                    error: None,
-                },
-                Err(err) => CacheCleanItemResult {
-                    ecosystem: info.ecosystem,
-                    bucket: info.bucket,
-                    path: info.path.clone(),
-                    size_bytes: info.size_bytes,
-                    removed: false,
-                    cancelled: false,
-                    error: Some(err),
-                },
-            }
+                if !is_valid {
+                    CacheCleanItemResult {
+                        ecosystem: info.ecosystem,
+                        bucket: info.bucket,
+                        path: info.path.clone(),
+                        size_bytes: info.size_bytes,
+                        removed: false,
+                        cancelled: false,
+                        error: Some(
+                            "Refused to remove: path is not a valid developer cache directory"
+                                .to_string(),
+                        ),
+                    }
+                } else {
+                    let res = if info.bucket == CacheBucket::GoModCache {
+                        remove_directory_force_readonly(&info.path, mode)
+                    } else {
+                        remove_directory(&info.path, mode)
+                    };
+
+                    match res {
+                        Ok(()) => CacheCleanItemResult {
+                            ecosystem: info.ecosystem,
+                            bucket: info.bucket,
+                            path: info.path.clone(),
+                            size_bytes: info.size_bytes,
+                            removed: true,
+                            cancelled: false,
+                            error: None,
+                        },
+                        Err(err) => CacheCleanItemResult {
+                            ecosystem: info.ecosystem,
+                            bucket: info.bucket,
+                            path: info.path.clone(),
+                            size_bytes: info.size_bytes,
+                            removed: false,
+                            cancelled: false,
+                            error: Some(err),
+                        },
+                    }
+                }
+            };
+            on_done(&item);
+            item
         })
         .collect();
 
