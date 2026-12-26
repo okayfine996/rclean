@@ -115,6 +115,8 @@ xclean --dry-run --json ~/workspace
 
 `xclean apps` targets **unambiguous** caches, logs, crash dumps, auto-updater leftovers, and rebuildable binaries for 36 developer tools across macOS, Linux, and Windows. User configs, extensions, databases, chat history, VM disk images (`Docker.raw`, `ext4.vhdx`, Colima Lima disks), Android AVDs, Xcode `Products`, Claude `downloads`/`paste-cache`/`shell-snapshots`, and Ollama models are **never** touched.
 
+Compiler cache directories containing ccache configuration (including a file selected by `CCACHE_CONFIGPATH`) are skipped entirely; independent cache directories remain eligible for cleanup. Use ccache's own cache-clear operation when its cache and configuration share a directory.
+
 Every entry across `Projects`, `Caches`, and `Apps` displays an explicit **3-tier deletion impact**:
 - **`safe`**: Auto-rebuilt locally on next launch/build — no data loss, no downloads needed.
 - **`re-dl`**: No personal data lost, but requires network re-download or a re-install command (skipped unless `--include-redownload` / `--only`, or toggled manually with `Space` in TUI).
