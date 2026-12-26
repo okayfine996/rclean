@@ -114,6 +114,8 @@ xclean --dry-run --json ~/workspace
 
 `xclean apps` 面向 macOS / Linux / Windows 上 36 款常见开发者软件，只清理**边界清晰、无歧义**的缓存、日志、崩溃转储、自动更新包与可重建二进制文件。用户配置、扩展、数据库、对话记录、虚拟机磁盘（`Docker.raw`、`ext4.vhdx`、Colima Lima 磁盘）、Android AVD、Xcode `Products`、Claude 的 `downloads`/`paste-cache`/`shell-snapshots` 以及 Ollama 模型**绝不触碰**。
 
+含有 ccache 配置（包括 `CCACHE_CONFIGPATH` 指定的配置文件）的编译缓存目录会被整体跳过，独立的缓存目录仍可清理。缓存与配置共用目录时，请使用 ccache 自带的缓存清理命令。
+
 `Projects`、`Caches` 与 `Apps` 三个模块均采用统一的**三级删除影响模型**：
 - **`safe`**：纯本地缓存或构建产物，下次启动/构建自动重建，无数据丢失、无需联网。
 - **`re-dl`**：不丢失个人数据，但下次需要联网重新下载或执行安装命令（默认批量清理跳过，可通过 `--include-redownload` / `--only` 或 TUI 中按 `Space` 单独勾选）。

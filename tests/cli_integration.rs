@@ -954,3 +954,78 @@ fn apps_subcommand_dry_run_filters_and_validation() {
     assert!(stdout.contains("xcode-archives"), "stdout: {stdout}");
     assert!(stdout.contains("review!"), "stdout: {stdout}");
 }
+
+#[test]
+fn apps_compiler_cache_preserves_configuration() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let ccache = tmp.path().join("ccache");
+    let sccache = tmp.path().join("sccache");
+    for dir in [&home, &ccache, &sccache] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let config = ccache.join("ccache.conf");
+    let cache_entry = ccache.join("entry");
+    fs::write(&config, b"max_size = 7G").unwrap();
+    fs::write(&cache_entry, b"cached object").unwrap();
+    fs::write(sccache.join("entry"), b"sccache").unwrap();
+
+    let command = || {
+        let mut cmd = bin_cmd();
+        cmd.args(["apps", "--no-config", "--only", "compiler-cache", "--json"])
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("CCACHE_DIR", &ccache)
+            .env("SCCACHE_DIR", &sccache)
+            .env_remove("CCACHE_CONFIGPATH");
+        cmd
+    };
+
+    let preview = command().arg("--dry-run").output().unwrap();
+    assert!(preview.status.success());
+    let json: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    let paths = json["apps"][0]["paths"].as_array().unwrap();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(Path::new(paths[0].as_str().unwrap()), sccache);
+    assert_eq!(json["safe_size_bytes"], 7);
+
+    let clean = command().arg("--yes").output().unwrap();
+    assert!(
+        clean.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    assert_eq!(fs::read(&config).unwrap(), b"max_size = 7G");
+    assert_eq!(fs::read(&cache_entry).unwrap(), b"cached object");
+    assert!(!sccache.exists());
+
+    // An explicitly configured, differently named file is protected too.
+    let custom = ccache.join("settings.conf");
+    fs::rename(&config, &custom).unwrap();
+    let preview = command()
+        .env("CCACHE_CONFIGPATH", &custom)
+        .arg("--dry-run")
+        .output()
+        .unwrap();
+    assert!(preview.status.success());
+    let json: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(json["safe_size_bytes"], 0);
+    let clean = command()
+        .env("CCACHE_CONFIGPATH", &custom)
+        .arg("--yes")
+        .output()
+        .unwrap();
+    assert!(clean.status.success());
+    assert_eq!(fs::read(&custom).unwrap(), b"max_size = 7G");
+    assert!(cache_entry.exists());
+
+    // Without a configuration file, a dedicated ccache root is still eligible.
+    fs::remove_file(&custom).unwrap();
+    let preview = command().arg("--dry-run").output().unwrap();
+    assert!(preview.status.success());
+    let json: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(json["safe_size_bytes"], 13);
+    let clean = command().arg("--yes").output().unwrap();
+    assert!(clean.status.success());
+    assert!(!ccache.exists());
+}

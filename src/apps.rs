@@ -457,7 +457,7 @@ impl AppCleanerId {
                 category: AppCategory::Container,
                 impact: CleanImpact::Safe,
                 impact_note: "Next C/C++/Rust build recompiles without warm object cache (slower once)",
-                preserved_note: "Preserves source code, toolchains & installed binaries",
+                preserved_note: "Preserves source code, toolchains, installed binaries & ccache configuration (protected directories skipped)",
                 description: "C/C++/Rust ccache & sccache object caches",
                 markers: &[],
             },
@@ -736,6 +736,51 @@ fn safe_env_dir(var: &str, forbidden_roots: &[PathBuf]) -> Option<PathBuf> {
         return None;
     }
     Some(path)
+}
+
+/// Compiler cache roots are removed recursively, so never select a root that
+/// may contain ccache configuration. Treat an unreadable entry conservatively
+/// and use symlink metadata so even a dangling configuration link is protected.
+fn compiler_cache_has_config(path: &Path) -> bool {
+    if !matches!(
+        fs::symlink_metadata(path.join("ccache.conf")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return true;
+    }
+
+    let Ok(root) = fs::canonicalize(path) else {
+        return false;
+    };
+    let inside = |config: &Path| {
+        // Check the canonical parent as well as the file itself: deleting a
+        // config symlink inside this root still destroys the configured path.
+        let parent = config.parent().filter(|p| !p.as_os_str().is_empty());
+        fs::canonicalize(parent.unwrap_or_else(|| Path::new(".")))
+            .is_ok_and(|p| p.starts_with(&root))
+            || fs::canonicalize(config).is_ok_and(|p| p.starts_with(&root))
+    };
+
+    if let Some(config) = std::env::var_os("CCACHE_CONFIGPATH").filter(|v| !v.is_empty())
+        && inside(Path::new(&config))
+    {
+        return true;
+    }
+
+    // Also protect a configured ccache directory nested inside another
+    // candidate, e.g. when the configured sccache root overlaps it.
+    if let Some(dir) = std::env::var_os("CCACHE_DIR").filter(|v| !v.is_empty()) {
+        let config = PathBuf::from(dir).join("ccache.conf");
+        if !matches!(
+            fs::symlink_metadata(&config),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        ) && inside(&config)
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn push_electron_safe_subdirs(out: &mut Vec<PathBuf>, app_root: &Path) {
@@ -1274,6 +1319,9 @@ fn resolve_app_paths_with_roots(
         }
     }
 
+    if id == AppCleanerId::CompilerCache {
+        out.retain(|path| !compiler_cache_has_config(path));
+    }
     dedup_safe_paths(out, forbidden_roots)
 }
 
@@ -1646,6 +1694,13 @@ fn clean_single_app(
         if !is_real_dir(path) {
             continue;
         }
+        if info.id == AppCleanerId::CompilerCache && compiler_cache_has_config(path) {
+            errors.push(format!(
+                "Refused to remove compiler cache containing ccache configuration '{}'",
+                path.display()
+            ));
+            continue;
+        }
         let canon = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
         if !allowed.contains(&canon) || !is_safe_target_dir(path, forbidden_roots) {
             errors.push(format!(
@@ -1860,6 +1915,56 @@ mod tests {
         assert_eq!(summary.failed_count, 1);
         assert_eq!(summary.freed_bytes, 0);
         assert!(external.join("secret.txt").exists());
+    }
+
+    #[test]
+    fn compiler_cache_revalidates_config_added_after_scan() {
+        let tmp = TempDir::new().unwrap();
+        let env = test_env(tmp.path());
+        let cache = tmp.path().join("ccache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("entry"), b"cache").unwrap();
+        // Model a stale selection from before the user added a config file.
+        let info = AppCleanerInfo {
+            id: AppCleanerId::CompilerCache,
+            slug: "compiler-cache",
+            name: "ccache / sccache",
+            category: AppCategory::Container,
+            impact: CleanImpact::Safe,
+            impact_note: "test",
+            preserved_note: "test",
+            description: "test",
+            detail: "ccache".to_string(),
+            paths: vec![cache.clone()],
+            path_sizes: vec![PathSizeInfo {
+                path: cache.clone(),
+                size_bytes: 5,
+                file_count: 1,
+            }],
+            exists: true,
+            is_running: false,
+            size_bytes: 5,
+            file_count: 1,
+        };
+        fs::write(cache.join("ccache.conf"), b"max_size = 7G").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let summary = clean_apps_with_env(&env, &[info], CleanMode::Permanent, &cancel, |_| {});
+        assert_eq!(summary.failed_count, 1);
+        assert_eq!(summary.freed_bytes, 0);
+        assert!(summary.results[0].removed_paths.is_empty());
+        assert!(
+            summary.results[0]
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("ccache configuration")
+        );
+        assert_eq!(
+            fs::read(cache.join("ccache.conf")).unwrap(),
+            b"max_size = 7G"
+        );
+        assert!(cache.join("entry").exists());
     }
 
     #[test]

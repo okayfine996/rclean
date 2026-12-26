@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Protect ccache configuration by skipping affected compiler cache roots during discovery and rechecking before deletion.
+
 ## [0.4.0] - 2026-12-25
 
 ### Added
